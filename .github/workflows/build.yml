@@ -54,6 +54,14 @@ jobs:
           Start-Process $exe -ArgumentList '-d', "$PWD\core" -RedirectStandardOutput core\log.txt
           Start-Sleep 4
           Get-Content core\log.txt
+          foreach ($path in '/configs', '/group', '/proxies/PROXY/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204') {
+            $c = New-Object System.IO.Pipes.NamedPipeClientStream '.', 'verge-mihomo-release-test', 'InOut'
+            $c.Connect(3000)
+            $b = [Text.Encoding]::ASCII.GetBytes("GET $path HTTP/1.0`r`nHost: mihomo`r`n`r`n")
+            $c.Write($b, 0, $b.Length)
+            "PIPE $path " + (New-Object IO.StreamReader $c).ReadToEnd().Replace("`r`n", ' ')
+            $c.Dispose()
+          }
       - name: Запуск и расход памяти
         shell: pwsh
         run: |
@@ -74,6 +82,8 @@ jobs:
           }
           $middle = [int]([Win.Api]::GetSystemMetrics(0) / 2)
           [Win.Api]::SetCursorPos(5, 400) | Out-Null
+          # Без ввода островок решит, что за компьютером никого нет.
+          [Win.Api]::mouse_event(1, 1, 1, 0, 0)
           Report "Запуск"
           Report "Свёрнут"
           Shot "live-compact"

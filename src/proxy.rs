@@ -322,7 +322,9 @@ pub fn spawn(hwnd: HWND, send: impl Fn(Option<Proxy>) -> bool + Send + 'static) 
                 continue;
             }
             let pace = level.min(2) - 1;
-            if user_present() {
+            // Пока человека нет, серверы не дёргаем. Но первый раз прочитать надо: островок мог
+            // запуститься вместе с Windows раньше, чем кто-то тронет мышь.
+            if pipe.is_none() || user_present() {
                 let open = level == 2;
                 let mut state = pipe.as_deref().and_then(|p| read(p, open));
                 if state.is_none() {
