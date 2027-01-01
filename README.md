@@ -26,7 +26,9 @@
 
 ## Сборка
 
-Готовый exe: вкладка Actions → последняя сборка → Artifacts → `ostrov`.
+Готовый exe: <https://github.com/Ametas/island/releases/latest/download/ostrov.exe>.
+
+Новый релиз: поднять `version` в `Cargo.toml` (и в `Cargo.lock`, это делает `cargo build`) и запушить в `main`.
 
 На Windows: `cargo build --release`.
 Из Linux: `cargo build --release --target x86_64-pc-windows-gnu` (нужен mingw-w64).

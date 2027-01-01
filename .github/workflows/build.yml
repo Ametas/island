@@ -2,6 +2,7 @@ name: Сборка
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -9,12 +10,16 @@ permissions:
   contents: read
 
 jobs:
-  windows:
+  test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Тесты
-        run: cargo test --locked
+      - uses: actions/checkout@v5
+      - run: cargo test --locked
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
       - name: Сборка
         run: cargo build --release --locked
       - name: Запуск и расход памяти
@@ -26,8 +31,30 @@ jobs:
           if ($p.HasExited) { throw "Островок упал при запуске, код $($p.ExitCode)" }
           "Private: {0:N1} МБ, Working set: {1:N1} МБ, CPU: {2:N2} с" -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), $p.TotalProcessorTime.TotalSeconds
           Stop-Process $p
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ostrov
           path: target/release/ostrov.exe
           if-no-files-found: error
+
+  # Релиз выходит, когда в main попадает новая версия из Cargo.toml.
+  release:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Релиз $tag уже есть. Чтобы выпустить новый, подними version в Cargo.toml."
+            exit 0
+          fi
+          gh run download "$GITHUB_RUN_ID" -n ostrov -D dist
+          gh release create "$tag" dist/ostrov.exe --target "$GITHUB_SHA" --title "Островок $tag" --generate-notes
