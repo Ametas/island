@@ -4,11 +4,12 @@ use crate::{
     anim::Spring,
     client::App,
     metrics::{self, Metrics},
+    proxy::{Country, Delay, Proxy},
 };
 use std::collections::VecDeque;
 
 pub const CANVAS_W: f32 = 410.0;
-pub const CANVAS_H: f32 = 352.0;
+pub const CANVAS_H: f32 = 456.0;
 pub const TOP: f32 = 8.0;
 pub const NOTE_W: f32 = 372.0;
 pub const HOVER_W: f32 = 330.0;
@@ -20,7 +21,7 @@ const HOVER_DELAY: f64 = 0.18;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
 const QUEUE_MAX: usize = 5;
-const HIDDEN_Y: f32 = -352.0;
+const HIDDEN_Y: f32 = -456.0;
 const PILL_H: f32 = 32.0;
 /// Сколько спрятанного островка торчит из-под края экрана: в покое и под курсором.
 const PEEK: f32 = 4.0;
@@ -39,6 +40,8 @@ pub enum View {
 pub enum Action {
     OpenTelegram,
     OpenPrivacySettings,
+    /// Настройки свёрнутого вида изменились, пора их сохранить.
+    SaveParts,
 }
 
 #[derive(Clone, Debug)]
@@ -61,10 +64,47 @@ pub struct Clock {
 /// То, что видно в свёрнутом островке. Не изменилось — не перерисовываем.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Compact {
+    pub country: Option<Country>,
+    pub delay: Option<Delay>,
     pub cpu: u32,
     pub ram: u32,
     pub down: String,
     pub up: String,
+}
+
+/// Части свёрнутого островка, которые можно включать и выключать. Время видно всегда.
+pub const PARTS: [(&str, f32); 5] = [
+    ("Загрузка ЦП", 38.0),
+    ("Память", 38.0),
+    ("Скорость сети", 48.0),
+    ("Прокси: флаг и задержка", 50.0),
+    ("Новые сообщения", 42.0),
+];
+pub const CPU: usize = 0;
+pub const RAM: usize = 1;
+pub const NET: usize = 2;
+pub const PROXY: usize = 3;
+pub const CHAT: usize = 4;
+pub const ALL_PARTS: u32 = 0b11111;
+pub const PILL_PAD: f32 = 14.0;
+pub const TIME_W: f32 = 52.0;
+
+/// Раскладка страницы настроек, отсчёт от верха островка.
+pub const PREVIEW_Y: f32 = 72.0;
+pub const TOGGLES_Y: f32 = 102.0;
+pub const TOGGLE_H: f32 = 34.0;
+const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
+/// Центры круглых кнопок от краёв островка.
+pub const BUTTON: f32 = 28.0;
+const BUTTON_HIT: f32 = 20.0;
+
+/// На что наведён курсор в раскрытом виде.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Gear,
+    Back,
+    Toggle(usize),
+    Chat,
 }
 
 pub struct Model {
@@ -89,10 +129,17 @@ pub struct Model {
     pub glow: Spring,
     pub metrics: Option<Metrics>,
     pub compact: Compact,
-    /// Показывать ли показатели в свёрнутом виде.
-    compact_on: bool,
-    /// 0 — в свёрнутом виде только часы, 1 — ещё и показатели.
-    pub dense: Spring,
+    pub proxy: Option<Proxy>,
+    /// Включённые части свёрнутого вида, битовая маска.
+    enabled: u32,
+    /// Насколько каждая часть видна в свёрнутом виде.
+    pub parts: [Spring; 5],
+    /// Положение тогглеров.
+    pub toggles: [Spring; 5],
+    settings: bool,
+    /// 0 — главная страница, 1 — настройки.
+    pub page: Spring,
+    pub hit: Option<Hit>,
     /// Полоски загрузки: ЦП, память, ГП, диск.
     pub bars: [Spring; 4],
     queue: VecDeque<Note>,
@@ -127,8 +174,13 @@ impl Model {
             glow: Spring::new(0.0, 0.3, 1.0, 0.004),
             metrics: None,
             compact: Compact::default(),
-            compact_on: false,
-            dense: Spring::new(0.0, 0.4, 1.0, 0.004),
+            proxy: None,
+            enabled: 1 << CHAT,
+            parts: [Spring::new(0.0, 0.4, 1.0, 0.004); 5],
+            toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 5],
+            settings: false,
+            page: Spring::new(0.0, 0.42, 0.9, 0.002),
+            hit: None,
             bars: [Spring::new(0.0, 0.5, 1.0, 0.1); 4],
             queue: VecDeque::new(),
             note_shown: 0.0,
@@ -167,9 +219,17 @@ impl Model {
         self.clock = clock;
     }
 
-    pub fn set_compact(&mut self, on: bool) {
-        self.compact_on = on;
+    pub fn set_parts(&mut self, enabled: u32) {
+        self.enabled = enabled & ALL_PARTS;
         self.retarget();
+    }
+
+    pub fn parts_enabled(&self) -> u32 {
+        self.enabled
+    }
+
+    fn on(&self, part: usize) -> bool {
+        self.enabled & 1 << part != 0
     }
 
     /// Нужны ли сейчас показатели: `Some(true)` — вместе с диском и видеокартой.
@@ -177,14 +237,77 @@ impl Model {
         match self.view() {
             _ if self.hidden => None,
             View::Hover => Some(true),
-            View::Clock if self.compact_on => Some(false),
+            View::Clock if self.on(CPU) || self.on(RAM) || self.on(NET) => Some(false),
             _ => None,
         }
+    }
+
+    /// Насколько подробно следить за прокси, см. `proxy::Watcher`.
+    pub fn wants_proxy(&self) -> u8 {
+        match self.view() {
+            _ if self.hidden => 0,
+            View::Hover => 2,
+            View::Clock if self.on(PROXY) => 1,
+            _ => 0,
+        }
+    }
+
+    /// Возвращает `true`, если картинка изменилась.
+    pub fn set_proxy(&mut self, proxy: Option<Proxy>) -> bool {
+        let (country, delay) = (proxy.as_ref().and_then(|p| p.country), proxy.as_ref().map(|p| p.delay));
+        let changed = self.view() == View::Hover || (country, delay) != (self.compact.country, self.compact.delay);
+        if proxy.is_some() {
+            // Когда mihomo пропал, блок ещё исчезает: прежние данные нужны до конца анимации.
+            (self.compact.country, self.compact.delay) = (country, delay);
+        } else {
+            self.compact.delay = None;
+        }
+        self.proxy = proxy;
+        self.retarget();
+        changed
+    }
+
+    /// Строки под названием сервера в раскрытом виде.
+    fn proxy_h(&self) -> f32 {
+        self.proxy.as_ref().map_or(0.0, |p| 26.0 + 15.0 * (2 + p.others.len()) as f32)
+    }
+
+    /// Ширина свёрнутого островка при текущем положении частей.
+    pub fn pill_w(&self) -> f32 {
+        let parts = self.parts.iter().zip(PARTS).map(|(s, (_, w))| s.x * w);
+        PILL_PAD * 2.0 + TIME_W + parts.sum::<f32>()
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.view() != View::Hover {
+            return None;
+        }
+        let (x, y) = (x - (CANVAS_W - HOVER_W) / 2.0, y - TOP);
+        let near = |cx: f32| (x - cx).abs() < BUTTON_HIT && (y - BUTTON).abs() < BUTTON_HIT;
+        if self.settings {
+            if near(BUTTON) {
+                return Some(Hit::Back);
+            }
+            let row = (y - TOGGLES_Y) / TOGGLE_H;
+            return (row >= 0.0 && (row as usize) < PARTS.len()).then_some(Hit::Toggle(row as usize));
+        }
+        if near(HOVER_W - BUTTON) {
+            return Some(Hit::Gear);
+        }
+        (self.unread > 0 && y > self.h.target - 42.0 && y < self.h.target).then_some(Hit::Chat)
+    }
+
+    /// Курсор сдвинулся. `true` — подсветка изменилась, нужен новый кадр.
+    pub fn point(&mut self, x: f32, y: f32) -> bool {
+        let hit = self.hit_test(x, y);
+        std::mem::replace(&mut self.hit, hit) != hit
     }
 
     /// Возвращает `true`, если картинка изменилась.
     pub fn set_metrics(&mut self, m: Metrics) -> bool {
         let compact = Compact {
+            country: self.compact.country,
+            delay: self.compact.delay,
             cpu: m.cpu.round() as u32,
             ram: m.ram.round() as u32,
             down: metrics::tiny(m.down),
@@ -276,7 +399,7 @@ impl Model {
         self.tucked && self.pointer && y >= PEEK_HOVER
     }
 
-    pub fn click(&mut self, now: f64) -> Option<Action> {
+    pub fn click(&mut self, x: f32, y: f32, now: f64) -> Option<Action> {
         if self.tucked {
             self.set_tucked(false);
             return None;
@@ -289,6 +412,18 @@ impl Model {
             self.hover_at = None;
             self.tick(now);
             return action;
+        }
+        if self.view() == View::Hover {
+            let hit = self.hit_test(x, y)?;
+            match hit {
+                Hit::Gear => self.settings = true,
+                Hit::Back => self.settings = false,
+                Hit::Toggle(i) => self.enabled ^= 1 << i,
+                Hit::Chat => return Some(Action::OpenTelegram),
+            }
+            self.retarget();
+            self.point(x, y);
+            return matches!(hit, Hit::Toggle(_)).then_some(Action::SaveParts);
         }
         (self.unread > 0).then_some(Action::OpenTelegram)
     }
@@ -308,6 +443,9 @@ impl Model {
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
             self.hover = true;
+            self.settings = false;
+            self.page.target = 0.0;
+            self.page.snap();
         }
         if self.note_deadline().is_some_and(|t| now >= t) {
             self.note_live = false;
@@ -339,20 +477,30 @@ impl Model {
 
     fn retarget(&mut self) {
         let unread = self.unread > 0;
-        let dense = self.compact_on && self.metrics.is_some();
-        self.dense.target = dense as u8 as f32;
+        let preview = self.view() == View::Hover && self.settings;
+        let shown = [
+            self.metrics.is_some(),
+            self.metrics.is_some(),
+            self.metrics.is_some(),
+            self.proxy.is_some(),
+            // В предпросмотре счётчик виден и без новых сообщений, иначе тогглер будто не работает.
+            unread || preview,
+        ];
+        let mut pill = PILL_PAD * 2.0 + TIME_W;
+        for (i, (_, width)) in PARTS.iter().enumerate() {
+            let on = self.on(i);
+            self.toggles[i].target = on as u8 as f32;
+            self.parts[i].target = (on && shown[i]) as u8 as f32;
+            pill += width * self.parts[i].target;
+        }
+        self.page.target = self.settings as u8 as f32;
         let (w, h) = match self.view() {
-            View::Clock => {
-                let w = match (dense, unread) {
-                    (false, false) => 80.0,
-                    (false, true) => 130.0,
-                    (true, false) => 196.0,
-                    (true, true) => 238.0,
-                };
-                (w, PILL_H)
-            }
+            View::Clock => (pill, PILL_H),
             View::Tucked => (if self.hover { 112.0 } else { 88.0 }, PILL_H),
-            View::Hover => (HOVER_W, HEADER_H + METRICS_H + if unread { 34.0 } else { 0.0 }),
+            View::Hover if self.settings => (HOVER_W, SETTINGS_H),
+            View::Hover => {
+                (HOVER_W, HEADER_H + METRICS_H + self.proxy_h() + if unread { 34.0 } else { 0.0 })
+            }
             View::Note => {
                 let lines = self.note.as_ref().map_or(1, |n| n.lines);
                 (NOTE_W, [60.0, 70.0, 88.0][lines.min(2) as usize])
@@ -382,8 +530,10 @@ impl Model {
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
         [&mut self.w, &mut self.h, &mut self.y, &mut self.roll, &mut self.badge, &mut self.icon]
             .into_iter()
-            .chain([&mut self.alpha, &mut self.glow, &mut self.dense])
+            .chain([&mut self.alpha, &mut self.glow, &mut self.page])
             .chain(self.bars.iter_mut())
+            .chain(self.parts.iter_mut())
+            .chain(self.toggles.iter_mut())
             .chain(self.views.iter_mut())
     }
 
@@ -490,8 +640,8 @@ mod tests {
     fn metrics_only_when_visible_and_changed() {
         let mut m = Model::new(clock("10:00"));
         assert_eq!(m.wants_metrics(), None);
-        m.set_compact(true);
-        assert_eq!(m.wants_metrics(), Some(false));
+        m.set_parts(ALL_PARTS);
+        assert_eq!((m.wants_metrics(), m.wants_proxy()), (Some(false), 1));
         let load = |cpu| Metrics { cpu, ..Default::default() };
         assert!(m.set_metrics(load(10.0)));
         assert!(!m.set_metrics(load(10.3)), "на экране те же 10%");
@@ -514,14 +664,76 @@ mod tests {
         assert_eq!(m.wants_metrics(), None);
     }
 
+    fn proxy(others: usize) -> Proxy {
+        Proxy {
+            name: "Berlin".into(),
+            country: Some(*b"DE"),
+            kind: "VLESS".into(),
+            group: "PROXY".into(),
+            mode: "rule".into(),
+            delay: Delay::Ms(42),
+            tun: false,
+            connections: 0,
+            received: 0,
+            sent: 0,
+            others: vec![("a".into(), "b".into()); others],
+        }
+    }
+
+    #[test]
+    fn settings_page_and_toggles() {
+        let left = (CANVAS_W - HOVER_W) / 2.0;
+        let (gear, back) = ((left + HOVER_W - BUTTON, TOP + BUTTON), (left + BUTTON, TOP + BUTTON));
+        let toggle = |i: usize| (left + 200.0, TOP + TOGGLES_Y + TOGGLE_H * (i as f32 + 0.5));
+        let mut m = Model::new(clock("10:00"));
+        m.set_parts(ALL_PARTS);
+        m.set_metrics(Metrics::default());
+        assert!(m.set_proxy(Some(proxy(3))));
+        assert!(!m.set_proxy(Some(proxy(1))), "в свёрнутом виде других групп не видно");
+        m.set_proxy(Some(proxy(3)));
+        m.set_unread(5);
+        m.set_pointer(true, 0.0);
+        m.tick(1.0);
+        while m.animate(1.0 / 20.0) {
+            assert!(m.h.x + TOP < CANVAS_H, "самый высокий вид должен влезать: {}", m.h.x);
+        }
+
+        assert!(m.point(gear.0, gear.1));
+        assert_eq!(m.click(left + 150.0, TOP + 150.0, 1.0), None, "клик по показателям ничего не открывает");
+        assert_eq!(m.click(left + 60.0, TOP + m.h.x - 15.0, 1.0), Some(Action::OpenTelegram));
+        assert_eq!(m.click(gear.0, gear.1, 1.0), None);
+        while m.animate(1.0 / 60.0) {}
+        assert_eq!((m.page.x, m.h.x), (1.0, SETTINGS_H));
+
+        let full = m.pill_w();
+        assert!(full < HOVER_W - 20.0, "предпросмотр должен влезать: {full}");
+        let (x, y) = toggle(PROXY);
+        assert_eq!(m.click(x, y, 2.0), Some(Action::SaveParts));
+        while m.animate(1.0 / 60.0) {}
+        assert_eq!(m.parts_enabled(), ALL_PARTS & !(1 << PROXY));
+        assert!((m.pill_w() - (full - PARTS[PROXY].1)).abs() < 0.01);
+
+        assert_eq!(m.click(back.0, back.1, 3.0), None);
+        while m.animate(1.0 / 60.0) {}
+        assert_eq!(m.page.x, 0.0);
+
+        // Уводим курсор со страницы настроек: в следующий раз откроется главная.
+        m.click(gear.0, gear.1, 3.0);
+        m.set_pointer(false, 4.0);
+        assert_eq!((m.view(), m.wants_proxy()), (View::Clock, 0));
+        m.set_pointer(true, 5.0);
+        m.tick(6.0);
+        assert_eq!(m.page.target, 0.0);
+    }
+
     #[test]
     fn click_actions() {
         let mut m = Model::new(clock("10:00"));
-        assert_eq!(m.click(0.0), None);
+        assert_eq!(m.click(205.0, 20.0, 0.0), None);
         m.set_unread(2);
-        assert_eq!(m.click(0.0), Some(Action::OpenTelegram));
+        assert_eq!(m.click(205.0, 20.0, 0.0), Some(Action::OpenTelegram));
         m.push(Note { action: Action::OpenPrivacySettings, ..note("a") }, 0.0);
-        assert_eq!(m.click(1.0), Some(Action::OpenPrivacySettings));
+        assert_eq!(m.click(205.0, 20.0, 1.0), Some(Action::OpenPrivacySettings));
         assert_eq!(m.view(), View::Clock);
     }
 
@@ -555,7 +767,7 @@ mod tests {
         assert_eq!(visible(&m), PEEK);
 
         m.set_unread(2);
-        assert_eq!(m.click(4.0), None, "клик возвращает островок, а не открывает Telegram");
+        assert_eq!(m.click(205.0, 20.0, 4.0), None, "клик возвращает островок, а не открывает Telegram");
         settle(&mut m);
         assert_eq!((m.view(), m.y.x, m.alpha.x, m.glow.x), (View::Clock, 0.0, 1.0, 0.0));
     }

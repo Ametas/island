@@ -4,8 +4,9 @@
 use crate::{
     metrics::{of, size, uptime},
     model::*,
+    proxy::{self, Country, Delay, Proxy},
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows::{
     core::*,
     Win32::{
@@ -31,11 +32,14 @@ const GREEN: D2D1_COLOR_F = rgba(0.36, 0.86, 0.56, 1.0);
 const VIOLET: D2D1_COLOR_F = rgba(0.69, 0.58, 1.0, 1.0);
 const ORANGE: D2D1_COLOR_F = rgba(1.0, 0.68, 0.34, 1.0);
 const CYAN: D2D1_COLOR_F = rgba(0.38, 0.82, 0.90, 1.0);
+const YELLOW: D2D1_COLOR_F = rgba(0.98, 0.82, 0.36, 1.0);
 const RED: D2D1_COLOR_F = rgba(1.0, 0.36, 0.34, 1.0);
 
 const NOTE_TEXT_X: f32 = 68.0;
 const NOTE_TEXT_W: f32 = NOTE_W - NOTE_TEXT_X - 20.0;
 const BODY_LINE: f32 = 18.0;
+/// Где начинаются данные в строках раскрытого вида.
+const TEXT_X: f32 = 77.0;
 
 const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
@@ -73,6 +77,8 @@ struct Fonts {
 struct Surface {
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// Последний нарисованный флаг.
+    flag: RefCell<Option<(Country, ID2D1BitmapBrush)>>,
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -229,7 +235,7 @@ impl Renderer {
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, bmp.into());
-            let s = Surface { rt, brush, dc, bmp, old, bits: bits.cast(), size };
+            let s = Surface { rt, brush, flag: RefCell::new(None), dc, bmp, old, bits: bits.cast(), size };
             s.rt.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
             Ok(s)
         }
@@ -285,6 +291,19 @@ impl Renderer {
             let _ = GdiFlush();
             std::slice::from_raw_parts(s.bits, (s.size.cx * s.size.cy * 4) as usize)
         }
+    }
+}
+
+fn count(unread: usize) -> String {
+    if unread > 99 { "99+".into() } else { unread.to_string() }
+}
+
+/// Задержка и её цвет.
+fn delay(d: Delay) -> (String, D2D1_COLOR_F) {
+    match d {
+        Delay::Unknown => ("…".into(), DIM),
+        Delay::Failed => ("нет".into(), RED),
+        Delay::Ms(ms) => (ms.to_string(), if ms < 200 { GREEN } else if ms < 500 { YELLOW } else { RED }),
     }
 }
 
@@ -346,34 +365,208 @@ impl Painter<'_> {
         self.text(&format!("{load}%"), &self.r.fonts.tiny, r, rgba(1.0, 1.0, 1.0, 0.85 * alpha));
     }
 
-    /// Свёрнутый вид: слева ЦП и память, по центру время, справа сеть и новые сообщения.
-    unsafe fn clock_view(&self, m: &Model, left: f32, w: f32, cy: f32, count: &str) {
-        let d = m.dense.x.clamp(0.0, 1.0);
-        let simple = left + w / 2.0;
-        self.time(m, simple + (left + 112.0 - simple) * d, cy, 14.0, &self.r.fonts.clock);
-        if d > 0.01 {
-            self.gauge(left + 13.0, cy, m.compact.cpu, GREEN, d);
-            self.gauge(left + 51.0, cy, m.compact.ram, VIOLET, d);
+    /// Свёрнутый вид: слева ЦП и память, потом время, справа сеть, прокси и новые сообщения.
+    unsafe fn pill_view(&self, m: &Model, left: f32, cy: f32) {
+        // Содержимое гаснет раньше, чем схлопнется место, и соседи на него не наезжают.
+        let p = |i: usize| (m.parts[i].x * 2.0 - 1.0).clamp(0.0, 1.0);
+        // Каждая часть занимает место пропорционально тому, насколько она уже появилась.
+        let mut x = left + PILL_PAD;
+        let mut take = |w: f32| {
+            x += w;
+            x - w
+        };
+        let cell = |i: usize| PARTS[i].1 * m.parts[i].x;
+
+        let at = take(cell(CPU));
+        if p(CPU) > 0.01 {
+            self.gauge(at, cy, m.compact.cpu, GREEN, p(CPU));
+        }
+        let at = take(cell(RAM));
+        if p(RAM) > 0.01 {
+            self.gauge(at, cy, m.compact.ram, VIOLET, p(RAM));
+        }
+        self.time(m, take(TIME_W) + TIME_W / 2.0, cy, 14.0, &self.r.fonts.clock);
+        let at = take(cell(NET));
+        if p(NET) > 0.01 {
             let net = |s: String, y: f32| {
-                let r = rect(left + 146.0, y - 7.0, 46.0, 14.0);
-                self.text(&s, &self.r.fonts.net, r, rgba(1.0, 1.0, 1.0, 0.75 * d));
+                let r = rect(at + 4.0, y - 7.0, 46.0, 14.0);
+                self.text(&s, &self.r.fonts.net, r, rgba(1.0, 1.0, 1.0, 0.75 * p(NET)));
             };
             net(format!("↓ {}", m.compact.down), cy - 5.5);
             net(format!("↑ {}", m.compact.up), cy + 5.5);
         }
-        let b = m.badge.x.max(0.0);
-        if b > 0.01 {
-            let icon = if d > 0.5 { left + 203.0 } else { left + 17.0 };
-            self.telegram(icon, cy, 9.0, b);
-            let color = D2D1_COLOR_F { a: b.min(1.0), ..LIGHT_BLUE };
-            let (x, w) = if d > 0.5 { (left + 210.0, 26.0) } else { (left + w - 35.0, 32.0) };
-            self.text(count, &self.r.fonts.count, rect(x, cy - 12.0, w, 24.0), color);
+        let at = take(cell(PROXY));
+        if p(PROXY) > 0.01 {
+            self.flag(m.compact.country, at + 9.0, cy, 7.5, p(PROXY));
+            let (text, color) = delay(m.compact.delay.unwrap_or(Delay::Unknown));
+            let color = D2D1_COLOR_F { a: color.a * p(PROXY), ..color };
+            self.text(&text, &self.r.fonts.tiny, rect(at + 20.0, cy - 9.0, 36.0, 17.0), color);
+        }
+        let at = take(cell(CHAT));
+        if p(CHAT) > 0.01 {
+            self.telegram(at + 10.0, cy, 9.0, p(CHAT));
+            let color = D2D1_COLOR_F { a: p(CHAT), ..LIGHT_BLUE };
+            self.text(&count(m.shown_unread.max(1)), &self.r.fonts.count, rect(at + 18.0, cy - 12.0, 27.0, 24.0), color);
+        }
+    }
+
+    unsafe fn circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+        self.color(color);
+        let e = D2D1_ELLIPSE { point: vec2(cx, cy), radiusX: r, radiusY: r };
+        self.s.rt.FillEllipse(&e, &self.s.brush);
+    }
+
+    unsafe fn line(&self, a: (f32, f32), b: (f32, f32), width: f32) {
+        self.s.rt.DrawLine(vec2(a.0, a.1), vec2(b.0, b.1), &self.s.brush, width, None);
+    }
+
+    /// Круглый флаг, а если страна неизвестна — серый кружок с меридианом.
+    unsafe fn flag(&self, country: Option<Country>, cx: f32, cy: f32, r: f32, alpha: f32) {
+        let brush = country.and_then(|c| self.flag_brush(c));
+        let Some((brush, size)) = brush else {
+            self.circle(cx, cy, r, rgba(1.0, 1.0, 1.0, 0.25 * alpha));
+            self.color(rgba(1.0, 1.0, 1.0, 0.8 * alpha));
+            let e = D2D1_ELLIPSE { point: vec2(cx, cy), radiusX: r * 0.35, radiusY: r * 0.7 };
+            self.s.rt.DrawEllipse(&e, &self.s.brush, 1.0, None);
+            return self.line((cx - r * 0.7, cy), (cx + r * 0.7, cy), 1.0);
+        };
+        // Картинка чуть больше круга, чтобы её сглаженный край остался за обрезом.
+        let k = r * 2.1 / size;
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx - r * 1.05, M32: cy - r * 1.05 };
+        brush.SetTransform(&m);
+        brush.SetOpacity(alpha * self.opacity.get());
+        let e = D2D1_ELLIPSE { point: vec2(cx, cy), radiusX: r, radiusY: r };
+        self.s.rt.FillEllipse(&e, &brush);
+    }
+
+    /// Кисть с флагом, заранее уменьшенным под экран: так он остаётся чётким.
+    unsafe fn flag_brush(&self, country: Country) -> Option<(ID2D1BitmapBrush, f32)> {
+        const SRC: usize = proxy::FLAG_SIZE;
+        let n = ((18.0 * self.r.dpi as f32 / 96.0) as usize).clamp(8, SRC);
+        let mut cache = self.s.flag.borrow_mut();
+        if cache.as_ref().is_none_or(|(c, _)| *c != country) {
+            let src = proxy::flag(country)?;
+            let mut px = Vec::with_capacity(n * n * 4);
+            for y in 0..n {
+                for x in 0..n {
+                    // Среднее по площади исходных пикселей.
+                    let span = |i: usize| i * SRC / n..((i + 1) * SRC).div_ceil(n);
+                    let (mut sum, mut k) = ([0u32; 3], 0);
+                    for sy in span(y) {
+                        for sx in span(x) {
+                            let p = src[sy * SRC + sx];
+                            (0..3).for_each(|c| sum[c] += p[c] as u32);
+                            k += 1;
+                        }
+                    }
+                    px.extend([(sum[2] / k) as u8, (sum[1] / k) as u8, (sum[0] / k) as u8, 255]);
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let size = D2D_SIZE_U { width: n as u32, height: n as u32 };
+            let bitmap = self.s.rt.CreateBitmap(size, Some(px.as_ptr().cast()), n as u32 * 4, &props).ok()?;
+            let brush = self.s.rt.CreateBitmapBrush(&bitmap, None, None).ok()?;
+            *cache = Some((country, brush));
+        }
+        cache.as_ref().map(|(_, b)| (b.clone(), n as f32))
+    }
+
+    /// Круглая кнопка, под курсором проступает подложка.
+    unsafe fn button(&self, m: &Model, hit: Hit, cx: f32, cy: f32) {
+        let a = if m.hit == Some(hit) { 0.18 } else { 0.07 };
+        self.circle(cx, cy, 14.0, rgba(1.0, 1.0, 1.0, a));
+        self.color(rgba(1.0, 1.0, 1.0, if m.hit == Some(hit) { 1.0 } else { 0.75 }));
+    }
+
+    unsafe fn gear(&self, m: &Model, cx: f32, cy: f32) {
+        self.button(m, Hit::Gear, cx, cy);
+        let e = D2D1_ELLIPSE { point: vec2(cx, cy), radiusX: 4.0, radiusY: 4.0 };
+        self.s.rt.DrawEllipse(&e, &self.s.brush, 2.0, None);
+        for i in 0..8 {
+            // Страница уезжает, и шестерёнка прокручивается вместе с ней.
+            let (sin, cos) = (std::f32::consts::FRAC_PI_4 * i as f32 - m.page.x * 2.4).sin_cos();
+            self.line((cx + cos * 4.6, cy + sin * 4.6), (cx + cos * 7.0, cy + sin * 7.0), 2.2);
+        }
+    }
+
+    unsafe fn settings(&self, m: &Model, l: f32) {
+        let (bx, by) = (l + BUTTON, TOP + BUTTON);
+        self.button(m, Hit::Back, bx, by);
+        self.line((bx + 2.0, by - 5.0), (bx - 3.0, by + 0.5), 1.8);
+        self.line((bx - 3.0, by - 0.5), (bx + 2.0, by + 5.0), 1.8);
+        self.text("Свёрнутый вид", &self.r.fonts.strong, rect(l + 52.0, by - 11.0, 200.0, 22.0), WHITE);
+
+        let (w, cy) = (m.pill_w(), TOP + PREVIEW_Y);
+        let left = l + (HOVER_W - w) / 2.0;
+        let pill = D2D1_ROUNDED_RECT { rect: rect(left, cy - 16.0, w, 32.0), radiusX: 16.0, radiusY: 16.0 };
+        self.color(rgba(1.0, 1.0, 1.0, 0.06));
+        self.s.rt.FillRoundedRectangle(&pill, &self.s.brush);
+        self.color(rgba(1.0, 1.0, 1.0, 0.16));
+        self.s.rt.DrawRoundedRectangle(&pill, &self.s.brush, 1.0, None);
+        self.pill_view(m, left, cy);
+
+        for (i, (name, _)) in PARTS.iter().enumerate() {
+            let y = TOP + TOGGLES_Y + TOGGLE_H * i as f32;
+            if m.hit == Some(Hit::Toggle(i)) {
+                self.color(rgba(1.0, 1.0, 1.0, 0.06));
+                let r = rect(l + 12.0, y, HOVER_W - 24.0, TOGGLE_H);
+                let row = D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 };
+                self.s.rt.FillRoundedRectangle(&row, &self.s.brush);
+            }
+            let missing = i == PROXY && m.proxy.is_none();
+            let name = if missing { "Прокси: Clash Verge не запущен" } else { name };
+            let color = if missing { DIM } else { WHITE };
+            self.text(name, &self.r.fonts.small, rect(l + 24.0, y, 230.0, TOGGLE_H), color);
+            self.toggle(m.toggles[i].x, l + HOVER_W - 24.0 - 36.0, y + TOGGLE_H / 2.0);
+        }
+    }
+
+    unsafe fn toggle(&self, on: f32, x: f32, cy: f32) {
+        let t = on.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let track = rgba(mix(0.24, GREEN.r * 0.85), mix(0.24, GREEN.g * 0.85), mix(0.26, GREEN.b * 0.85), 1.0);
+        self.bar(rect(x, cy - 10.0, 36.0, 20.0), track);
+        // В движении ручка чуть вытягивается, `on` с отскоком даёт ей пружинить.
+        let stretch = 4.0 * (1.0 - (2.0 * t - 1.0).abs());
+        let left = x + 2.0 + 16.0 * on.clamp(-0.08, 1.08) - stretch / 2.0;
+        self.bar(rect(left, cy - 8.0, 16.0 + stretch, 16.0), WHITE);
+    }
+
+    unsafe fn proxy(&self, p: &Proxy, l: f32, y: f32) {
+        let fonts = &self.r.fonts;
+        let right = HOVER_W - 22.0;
+        self.text("Прокси", &fonts.small, rect(l + 22.0, y, TEXT_X - 24.0, 18.0), WHITE);
+        self.flag(p.country, l + TEXT_X + 8.0, y + 9.5, 7.5, 1.0);
+        self.text(&p.name, &fonts.small, rect(l + TEXT_X + 22.0, y, right - TEXT_X - 84.0, 18.0), WHITE);
+        let (text, color) = delay(p.delay);
+        let text = if matches!(p.delay, Delay::Ms(_)) { format!("{text} мс") } else { text };
+        self.text(&text, &fonts.percent, rect(l + right - 60.0, y, 60.0, 18.0), color);
+
+        let mode = match p.mode.as_str() {
+            "global" => "глобальный",
+            "direct" => "без прокси",
+            _ => "по правилам",
+        };
+        let group = if p.group.is_empty() { String::new() } else { format!("группа {}", p.group) };
+        let about = [p.kind.as_str(), group.as_str(), mode].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+        let about = if p.tun { format!("{about}, TUN") } else { about };
+        let traffic = format!("Соединений {}, ↓ {}, ↑ {}", p.connections, size(p.received as f64), size(p.sent as f64));
+        let others = p.others.iter().map(|(group, server)| format!("{group}: {server}"));
+        for (i, line) in [about, traffic].into_iter().chain(others).enumerate() {
+            let r = rect(l + TEXT_X, y + 18.0 + 15.0 * i as f32, right - TEXT_X, 15.0);
+            self.text(&line, &fonts.tiny, r, DIM);
         }
     }
 
     /// Показатели в раскрытом виде.
     unsafe fn metrics(&self, m: &Model, l: f32, mut y: f32) {
-        const TEXT_X: f32 = 77.0;
         let right = HOVER_W - 22.0;
         let fonts = &self.r.fonts;
         let Some(x) = &m.metrics else { return };
@@ -503,25 +696,35 @@ impl Painter<'_> {
         rt.DrawRoundedRectangle(&pill(0.5), &self.s.brush, 1.0, None);
 
         rt.PushAxisAlignedClip(&rect(left, TOP, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        let count = if m.shown_unread > 99 { "99+".to_string() } else { m.shown_unread.to_string() };
 
         self.faded(m.views[View::Clock as usize].x, cx, cy, || {
-            self.clock_view(m, left, w, cy, &count);
+            self.pill_view(m, cx - m.pill_w() / 2.0, cy);
         });
 
         self.faded(m.views[View::Hover as usize].x, cx, cy, || {
-            let l = left;
-            self.time(m, l + 67.0, TOP + 36.0, 34.0, &self.r.fonts.big);
-            self.text(&m.clock.weekday, &self.r.fonts.strong, rect(l + 132.0, TOP + 17.0, 118.0, 20.0), WHITE);
-            self.text(&m.clock.date, &self.r.fonts.small, rect(l + 132.0, TOP + 36.0, 118.0, 20.0), DIM);
-            self.metrics(m, l, TOP + HEADER_H - 4.0);
-            let b = m.badge.x.clamp(0.0, 1.0);
-            if b > 0.01 {
-                let y = TOP + HEADER_H + METRICS_H + 9.0;
-                self.telegram(l + 31.0, y, 10.0, b);
-                let color = D2D1_COLOR_F { a: b, ..WHITE };
-                let line = format!("Новых сообщений: {count}");
-                self.text(&line, &self.r.fonts.small, rect(l + 50.0, y - 11.0, 190.0, 22.0), color);
+            // Страницы стоят бок о бок и ездят вместе, обрезает их край островка.
+            let page = m.page.x;
+            if page < 0.999 {
+                let l = left - page * HOVER_W;
+                self.time(m, l + 67.0, TOP + 36.0, 34.0, &self.r.fonts.big);
+                self.text(&m.clock.weekday, &self.r.fonts.strong, rect(l + 132.0, TOP + 17.0, 118.0, 20.0), WHITE);
+                self.text(&m.clock.date, &self.r.fonts.small, rect(l + 132.0, TOP + 36.0, 118.0, 20.0), DIM);
+                self.gear(m, l + HOVER_W - BUTTON, TOP + BUTTON);
+                self.metrics(m, l, TOP + HEADER_H - 4.0);
+                if let Some(p) = &m.proxy {
+                    self.proxy(p, l, TOP + HEADER_H + METRICS_H - 2.0);
+                }
+                let b = m.badge.x.clamp(0.0, 1.0);
+                if b > 0.01 {
+                    let y = TOP + m.h.x - 25.0;
+                    self.telegram(l + 31.0, y, 10.0, b);
+                    let color = D2D1_COLOR_F { a: b, ..WHITE };
+                    let line = format!("Новых сообщений: {}", count(m.shown_unread));
+                    self.text(&line, &self.r.fonts.small, rect(l + 50.0, y - 11.0, 190.0, 22.0), color);
+                }
+            }
+            if page > 0.001 {
+                self.settings(m, left + (1.0 - page) * HOVER_W);
             }
         });
 
@@ -657,14 +860,39 @@ mod tests {
                 size: 511_000_000_000,
             }),
         };
+        let server = |name: &str, ms: u32| Proxy {
+            name: name.trim_start_matches(|c: char| !c.is_alphabetic()).into(),
+            country: proxy::country(name),
+            kind: "VLESS".into(),
+            group: "PROXY".into(),
+            mode: "rule".into(),
+            delay: Delay::Ms(ms),
+            tun: true,
+            connections: 84,
+            received: 6_200_000_000,
+            sent: 410_000_000,
+            others: vec![("YouTube".into(), "Амстердам 1".into()), ("Игры".into(), "Хельсинки 3".into())],
+        };
+        let gear = |m: &mut Model| {
+            m.set_pointer(true, 0.0);
+            m.tick(1.0);
+            m.snap();
+            m.click((CANVAS_W + HOVER_W) / 2.0 - BUTTON, TOP + BUTTON, 1.0);
+        };
         let dense = |m: &mut Model| {
-            m.set_compact(true);
+            m.set_parts(ALL_PARTS);
             m.set_metrics(metrics());
+            m.set_proxy(Some(server("🇩🇪 Берлин 2", 42)));
         };
         add("e-dense", &dense, None);
         add("f-dense-unread", &|m| { dense(m); m.set_unread(12) }, None);
         add("g-metrics", &|m| { dense(m); hover(m) }, None);
         add("h-metrics-unread", &|m| { dense(m); m.set_unread(3); hover(m) }, None);
+        add("i-settings", &|m| { dense(m); gear(m); m.hit = Some(Hit::Toggle(2)) }, None);
+        add("j-settings-mid1", &|m| { dense(m); gear(m) }, Some(8));
+        add("k-settings-mid2", &|m| { dense(m); gear(m); m.snap(); m.set_parts(0b10110) }, Some(7));
+        add("l-slow", &|m| { dense(m); m.set_proxy(Some(server("Токио", 612))); }, None);
+        add("m-unknown", &|m| { dense(m); m.set_proxy(Some(server("Сервер", 240))); }, None);
         add("b-tucked-hover", &peek, None);
         add("c-tucked-unread", &|m| { m.set_unread(3); tuck(m) }, None);
         add("d-tucked-unread-hover", &|m| { m.set_unread(3); peek(m) }, None);

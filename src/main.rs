@@ -8,6 +8,7 @@ mod banners;
 mod client;
 mod metrics;
 mod model;
+mod proxy;
 mod render;
 mod telegram;
 
@@ -43,14 +44,16 @@ pub const WM_WAKE: u32 = WM_APP + 1;
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("Ostrov");
 const OWN_KEY: PCWSTR = w!(r"Software\Ostrov");
-const ONLY_CLOCK: PCWSTR = w!("OnlyClock");
+const PARTS: PCWSTR = w!("Compact");
 /// Как часто обновляем показатели и как скоро делаем второй замер после паузы, в секундах.
 const SAMPLE: f64 = 1.0;
 const SAMPLE_FIRST: f64 = 0.25;
 
 enum Input {
-    Pointer(bool),
-    Click,
+    /// Курсор внутри окна, координаты в пикселях.
+    Pointer(i32, i32),
+    Leave,
+    Click(i32, i32),
     MiddleClick,
     Menu,
     Moved,
@@ -62,6 +65,7 @@ thread_local! {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let at = || ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
     let push = |i| INPUT.with_borrow_mut(|q| q.push(i));
     match msg {
         WM_MOUSEMOVE => {
@@ -72,10 +76,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut t) };
-            push(Input::Pointer(true));
+            let (x, y) = at();
+            push(Input::Pointer(x, y));
         }
-        WM_MOUSELEAVE => push(Input::Pointer(false)),
-        WM_LBUTTONUP => push(Input::Click),
+        WM_MOUSELEAVE => push(Input::Leave),
+        WM_LBUTTONUP => {
+            let (x, y) = at();
+            push(Input::Click(x, y));
+        }
         WM_MBUTTONUP => push(Input::MiddleClick),
         WM_RBUTTONUP => push(Input::Menu),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => push(Input::Moved),
@@ -136,26 +144,27 @@ fn animations_enabled() -> bool {
 fn open(action: Action, app: &App) {
     match action {
         Action::OpenTelegram => app.open(),
+        Action::SaveParts => {}
         Action::OpenPrivacySettings => {
             client::launch("ms-settings:privacy-notifications");
         }
     }
 }
 
-/// Показатели в свёрнутом виде включены, пока их не выключили в меню.
-fn compact_metrics() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK, RRF_RT_REG_DWORD, None, None, None).is_err() }
+/// Что показывать в свёрнутом виде; пока не настроено — всё.
+fn load_parts() -> u32 {
+    let (mut value, mut size) = (0u32, 4u32);
+    let found = unsafe {
+        let data = Some((&raw mut value).cast());
+        RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, PARTS, RRF_RT_REG_DWORD, None, data, Some(&mut size)).is_ok()
+    };
+    if found { value } else { model::ALL_PARTS }
 }
 
-fn set_compact_metrics(on: bool) {
+fn save_parts(parts: u32) {
     unsafe {
-        if on {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK);
-        } else {
-            let one = 1u32;
-            let value = Some((&raw const one).cast());
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK, REG_DWORD.0, value, 4);
-        }
+        let value = Some((&raw const parts).cast());
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, PARTS, REG_DWORD.0, value, 4);
     }
 }
 
@@ -180,7 +189,6 @@ fn menu(hwnd: HWND) -> Result<i32> {
         let menu = CreatePopupMenu()?;
         let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING, 1, w!("Тестовое уведомление"))?;
-        AppendMenuW(menu, MF_STRING | check(compact_metrics()), 5, w!("Показатели в свёрнутом виде"))?;
         AppendMenuW(menu, MF_STRING | check(Banners::default().hidden()), 4, w!("Скрывать баннеры Telegram в Windows"))?;
         AppendMenuW(menu, MF_STRING | check(autostart()), 2, w!("Запускать вместе с Windows"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
@@ -231,16 +239,18 @@ fn main() -> Result<()> {
         // Запрос доступа обязан идти из UI-потока; результат увидит фоновый поток.
         let _request = UserNotificationListener::Current().and_then(|l| l.RequestAccessAsync());
         let (tx, rx) = mpsc::channel();
+        let proxy_tx = tx.clone();
+        let watcher = proxy::spawn(hwnd, move |p| proxy_tx.send(Event::Proxy(p)).is_ok());
         telegram::spawn(hwnd, tx);
-        run(hwnd, rx)
+        run(hwnd, rx, watcher)
     }
 }
 
-unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
+unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>, watcher: proxy::Watcher) -> Result<()> {
     let (mut area, dpi) = placement();
     let mut renderer = Renderer::new(dpi)?;
     let mut model = Model::new(read_clock().0);
-    model.set_compact(compact_metrics());
+    model.set_parts(load_parts());
     let mut sampler = Sampler::default();
     let mut next_sample = 0.0;
     let mut sampled = None;
@@ -266,11 +276,23 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
         let now = start.elapsed().as_secs_f64();
         for input in INPUT.take() {
             match input {
-                Input::Pointer(inside) => model.set_pointer(inside, now),
-                Input::Click => {
-                    if let Some(action) = model.click(now) {
-                        open(action, &model.app);
+                Input::Pointer(x, y) => {
+                    model.set_pointer(true, now);
+                    let k = 96.0 / renderer.dpi() as f32;
+                    dirty |= model.point(x as f32 * k, y as f32 * k);
+                }
+                Input::Leave => {
+                    model.hit = None;
+                    model.set_pointer(false, now);
+                }
+                Input::Click(x, y) => {
+                    let k = 96.0 / renderer.dpi() as f32;
+                    match model.click(x as f32 * k, y as f32 * k, now) {
+                        Some(Action::SaveParts) => save_parts(model.parts_enabled()),
+                        Some(action) => open(action, &model.app),
+                        None => {}
                     }
+                    dirty = true;
                 }
                 Input::MiddleClick => model.set_tucked(!model.tucked()),
                 Input::Moved => {
@@ -288,10 +310,6 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                         model.push(note, start.elapsed().as_secs_f64());
                     }
                     2 => set_autostart(!autostart()),
-                    5 => {
-                        set_compact_metrics(!compact_metrics());
-                        model.set_compact(compact_metrics());
-                    }
                     4 => {
                         let banners = Banners::default();
                         banners.set_hidden(!banners.hidden());
@@ -322,6 +340,7 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                         model.app = app;
                     }
                 }
+                Event::Proxy(p) => dirty |= model.set_proxy(p),
                 Event::Fullscreen(on) => model.set_hidden(on),
             }
         }
@@ -330,6 +349,7 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
         model.set_clock(clock);
         model.tick(now);
 
+        watcher.want(model.wants_proxy());
         let wants = model.wants_metrics();
         if let Some(detail) = wants {
             if now >= next_sample || wants != sampled {

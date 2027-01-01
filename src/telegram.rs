@@ -5,6 +5,7 @@ use crate::{
     banners::Banners,
     client::App,
     model::{Action, Note},
+    proxy::Proxy,
 };
 use std::{collections::HashMap, sync::mpsc::Sender, time::Duration};
 use windows::{
@@ -42,6 +43,8 @@ pub enum Event {
     /// Число новых и клиент, от которого последнее.
     Unread(usize, Option<App>),
     Fullscreen(bool),
+    /// Активный сервер mihomo; `None` — он не запущен.
+    Proxy(Option<Proxy>),
 }
 
 pub fn spawn(hwnd: HWND, tx: Sender<Event>) {
@@ -173,7 +176,7 @@ impl Inbox {
 }
 
 /// За компьютером ли пользователь. Пока его нет, уведомления не устаревают.
-fn user_present() -> bool {
+pub fn user_present() -> bool {
     let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     unsafe { !GetLastInputInfo(&mut info).as_bool() || GetTickCount().wrapping_sub(info.dwTime) < AWAY_MS }
 }
@@ -256,7 +259,7 @@ mod tests {
             .map(|e| match e {
                 Event::Note(n) => n.title,
                 Event::Unread(n, _) => format!("unread={n}"),
-                Event::Fullscreen(_) => unreachable!(),
+                Event::Fullscreen(_) | Event::Proxy(_) => unreachable!(),
             })
             .collect()
     }
