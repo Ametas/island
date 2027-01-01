@@ -1,0 +1,546 @@
+//! Рисование: программный Direct2D в обычный DIB. Без D3D-устройства драйвер видеокарты
+//! не загружается в процесс, а это главная статья расхода памяти у таких виджетов.
+
+use crate::model::*;
+use std::cell::Cell;
+use windows::{
+    core::*,
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+        },
+        UI::WindowsAndMessaging::*,
+    },
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+const FONT: PCWSTR = w!("Segoe UI");
+const WHITE: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 1.0);
+const DIM: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 0.58);
+const BLUE: D2D1_COLOR_F = rgba(0.16, 0.64, 0.93, 1.0);
+const LIGHT_BLUE: D2D1_COLOR_F = rgba(0.42, 0.78, 1.0, 1.0);
+
+const NOTE_TEXT_X: f32 = 68.0;
+const NOTE_TEXT_W: f32 = NOTE_W - NOTE_TEXT_X - 20.0;
+const BODY_LINE: f32 = 18.0;
+
+const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+fn vec2(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+/// Масштаб `s` вокруг точки (cx, cy) и сдвиг по вертикали.
+fn zoom(s: f32, cx: f32, cy: f32, dy: f32) -> Matrix3x2 {
+    Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) + dy }
+}
+
+struct Fonts {
+    clock: IDWriteTextFormat,
+    big: IDWriteTextFormat,
+    strong: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    count: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+}
+
+/// Поверхность под текущий DPI.
+struct Surface {
+    rt: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    size: SIZE,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Renderer {
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    fonts: Fonts,
+    plane: ID2D1PathGeometry,
+    dpi: u32,
+    surface: Option<Surface>,
+}
+
+impl Renderer {
+    pub fn new(dpi: u32) -> Result<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let font = |size: f32, weight, center: bool, wrap: bool| -> Result<IDWriteTextFormat> {
+                let f = dwrite.CreateTextFormat(
+                    FONT,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )?;
+                if center {
+                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                }
+                if wrap {
+                    f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, BODY_LINE, BODY_LINE * 0.78)?;
+                } else {
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                }
+                let dots = dwrite.CreateEllipsisTrimmingSign(&f)?;
+                let trim =
+                    DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                f.SetTrimming(&trim, &dots)?;
+                Ok(f)
+            };
+            let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            let normal = DWRITE_FONT_WEIGHT_NORMAL;
+            let fonts = Fonts {
+                clock: font(14.0, semi, true, false)?,
+                big: font(34.0, semi, true, false)?,
+                strong: font(14.0, semi, false, false)?,
+                small: font(13.0, normal, false, false)?,
+                count: font(13.0, semi, true, false)?,
+                body: font(13.0, normal, false, true)?,
+            };
+            let plane = plane(&d2d)?;
+            Ok(Self { d2d, dwrite, fonts, plane, dpi, surface: None })
+        }
+    }
+
+    pub fn set_dpi(&mut self, dpi: u32) {
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.surface = None;
+        }
+    }
+
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
+    pub fn size(&self) -> SIZE {
+        let px = |v: f32| (v * self.dpi as f32 / 96.0).ceil() as i32;
+        SIZE { cx: px(CANVAS_W), cy: px(CANVAS_H) }
+    }
+
+    /// Укладывает текст уведомления в две строки: возвращает текст (с многоточием) и число строк.
+    pub fn fit(&self, body: &str) -> (String, u8) {
+        let text = wide(body);
+        if text.is_empty() {
+            return (String::new(), 0);
+        }
+        let mut lines = [DWRITE_LINE_METRICS::default(); 2];
+        let mut count = 0;
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&text, &self.fonts.body, NOTE_TEXT_W, 1000.0) else {
+                return (body.into(), 1);
+            };
+            // Если строк больше двух, вернётся ошибка, но `count` будет верным; тогда спросим ещё раз.
+            if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() {
+                return (body.into(), count.clamp(1, 2) as u8);
+            }
+            let mut all = vec![DWRITE_LINE_METRICS::default(); count as usize];
+            if all.len() < 2 || layout.GetLineMetrics(Some(&mut all), &mut count).is_err() {
+                return (body.into(), 1);
+            }
+            lines.copy_from_slice(&all[..2]);
+        }
+        let end = (lines[0].length + lines[1].length) as usize;
+        // Пара символов в запас, чтобы многоточие не перенеслось на третью строку.
+        let mut cut = String::from_utf16_lossy(&text[..end.min(text.len())]);
+        cut.truncate(cut.trim_end().len());
+        for _ in 0..2 {
+            cut.pop();
+        }
+        let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || ",.;:-\u{200d}\u{fffd}".contains(c));
+        (format!("{cut}…"), 2)
+    }
+
+    fn create_surface(&self) -> Result<Surface> {
+        unsafe {
+            let size = self.size();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size.cx,
+                    biHeight: -size.cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi as f32,
+                dpiY: self.dpi as f32,
+                ..Default::default()
+            };
+            let rt = self.d2d.CreateDCRenderTarget(&props)?;
+            // Под прозрачным окном ClearType даёт цветную кайму.
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = rt.CreateSolidColorBrush(&WHITE, None)?;
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bmp.into());
+            let s = Surface { rt, brush, dc, bmp, old, bits: bits.cast(), size };
+            s.rt.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
+            Ok(s)
+        }
+    }
+
+    pub fn paint(&mut self, m: &Model) -> Result<()> {
+        if self.surface.is_none() {
+            self.surface = Some(self.create_surface()?);
+        }
+        let s = self.surface.as_ref().unwrap();
+        let p = Painter { s, r: self, opacity: Cell::new(1.0) };
+        let done = unsafe {
+            s.rt.BeginDraw();
+            p.island(m);
+            s.rt.EndDraw(None, None)
+        };
+        if done.is_err() {
+            // Например, D2DERR_RECREATE_TARGET: следующий кадр начнём с чистого листа.
+            self.surface = None;
+        }
+        done
+    }
+
+    pub fn present(&self, hwnd: HWND, pos: POINT, alpha: f32) -> Result<()> {
+        let Some(s) = &self.surface else { return Ok(()) };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GdiFlush();
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pos),
+                Some(&s.size),
+                Some(s.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+
+    /// Пиксели последнего кадра (BGRA, premultiplied) — для проверки картинки в тестах.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pixels(&self) -> &[u8] {
+        let s = self.surface.as_ref().expect("сначала paint()");
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(s.bits, (s.size.cx * s.size.cy * 4) as usize)
+        }
+    }
+}
+
+struct Painter<'a> {
+    s: &'a Surface,
+    r: &'a Renderer,
+    /// Общая прозрачность текущего вида: дешевле слоёв Direct2D, не нужен второй буфер.
+    opacity: Cell<f32>,
+}
+
+impl Painter<'_> {
+    unsafe fn color(&self, c: D2D1_COLOR_F) {
+        self.s.brush.SetColor(&D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c });
+    }
+
+    unsafe fn text(&self, s: &str, font: &IDWriteTextFormat, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        self.color(color);
+        self.s.rt.DrawText(
+            &wide(s),
+            font,
+            &r,
+            &self.s.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
+    /// Рисует `f` с общей прозрачностью и небольшим масштабом: так появляются и исчезают виды.
+    unsafe fn faded(&self, presence: f32, cx: f32, cy: f32, f: impl FnOnce()) {
+        // Старый вид гаснет раньше, чем проявится новый, поэтому тексты не накладываются.
+        let opacity = ((presence - 0.4) / 0.6).clamp(0.0, 1.0);
+        if opacity == 0.0 {
+            return;
+        }
+        let mut base = Matrix3x2::default();
+        self.s.rt.GetTransform(&mut base);
+        self.s.rt.SetTransform(&(zoom(0.9 + 0.1 * presence, cx, cy, 0.0) * base));
+        self.opacity.set(opacity);
+        f();
+        self.opacity.set(1.0);
+        self.s.rt.SetTransform(&base);
+    }
+
+    unsafe fn telegram(&self, cx: f32, cy: f32, radius: f32, scale: f32) {
+        let r = radius * scale;
+        if r < 0.5 {
+            return;
+        }
+        let rt = &self.s.rt;
+        self.color(BLUE);
+        rt.FillEllipse(&D2D1_ELLIPSE { point: vec2(cx, cy), radiusX: r, radiusY: r }, &self.s.brush);
+        let mut base = Matrix3x2::default();
+        rt.GetTransform(&mut base);
+        // Контур самолётика задан в сетке 24×24; центр чуть смещён, чтобы стоял ровно на глаз.
+        let k = r / 19.0;
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx - 12.8 * k, M32: cy - 11.9 * k };
+        rt.SetTransform(&(m * base));
+        self.color(WHITE);
+        rt.FillGeometry(&self.r.plane, &self.s.brush, None);
+        rt.SetTransform(&base);
+    }
+
+    /// Время посимвольно: сменившиеся цифры прокручиваются снизу вверх.
+    unsafe fn time(&self, m: &Model, cx: f32, cy: f32, size: f32, font: &IDWriteTextFormat) {
+        let cell = |c: char| size * if c.is_ascii_digit() { 0.56 } else if c == ':' { 0.28 } else { 0.7 };
+        let new: Vec<char> = m.clock.time.chars().collect();
+        let old: Vec<char> = m.prev_time.chars().collect();
+        let mut x = cx - new.iter().map(|&c| cell(c)).sum::<f32>() / 2.0;
+        let roll = m.roll.x;
+        let mut buf = [0u8; 4];
+        for (i, &c) in new.iter().enumerate() {
+            let w = cell(c);
+            // Рамка шире символа, чтобы CLIP не подрезал края.
+            let mut glyph = |c: char, dy: f32, alpha: f32| {
+                let r = rect(x - size / 2.0, cy - size + dy, w + size, size * 2.0);
+                self.text(c.encode_utf8(&mut buf), font, r, rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)));
+            };
+            let before = if old.len() == new.len() { old[i] } else { c };
+            if before == c || roll == 1.0 {
+                glyph(c, 0.0, 1.0);
+            } else {
+                glyph(before, -roll * size * 0.8, 1.0 - roll * 1.6);
+                glyph(c, (1.0 - roll) * size * 0.8, roll * 1.4 - 0.4);
+            }
+            x += w;
+        }
+    }
+
+    unsafe fn island(&self, m: &Model) {
+        let rt = &self.s.rt;
+        rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        rt.SetTransform(&zoom(1.0, 0.0, 0.0, m.y.x));
+
+        let (w, h) = (m.w.x, m.h.x);
+        let (left, cx) = ((CANVAS_W - w) / 2.0, CANVAS_W / 2.0);
+        let cy = TOP + h / 2.0;
+        let radius = (h / 2.0).min(28.0);
+        let pill = |inset: f32| D2D1_ROUNDED_RECT {
+            rect: rect(left + inset, TOP + inset, w - inset * 2.0, h - inset * 2.0),
+            radiusX: radius - inset,
+            radiusY: radius - inset,
+        };
+        // Спрятанный островок светлеет под курсором, а при новых сообщениях становится голубым.
+        let glow = m.glow.x.clamp(0.0, 1.0);
+        let tint = m.badge.x.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let fill = |base: f32, blue: f32| mix(base, mix(0.34, blue, tint), glow * mix(0.8, 1.0, tint));
+        self.color(rgba(fill(0.02, BLUE.r), fill(0.02, BLUE.g), fill(0.025, BLUE.b), 1.0));
+        rt.FillRoundedRectangle(&pill(0.0), &self.s.brush);
+        // Тонкая светлая кромка: на тёмных обоях островок не сливается с фоном.
+        self.color(rgba(1.0, 1.0, 1.0, 0.10 + 0.45 * glow));
+        rt.DrawRoundedRectangle(&pill(0.5), &self.s.brush, 1.0, None);
+
+        rt.PushAxisAlignedClip(&rect(left, TOP, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let count = if m.shown_unread > 99 { "99+".to_string() } else { m.shown_unread.to_string() };
+
+        self.faded(m.views[View::Clock as usize].x, cx, cy, || {
+            self.time(m, cx, cy, 14.0, &self.r.fonts.clock);
+            let b = m.badge.x.max(0.0);
+            if b > 0.01 {
+                self.telegram(left + 17.0, cy, 9.0, b);
+                let color = D2D1_COLOR_F { a: b.min(1.0), ..LIGHT_BLUE };
+                self.text(&count, &self.r.fonts.count, rect(left + w - 35.0, cy - 12.0, 32.0, 24.0), color);
+            }
+        });
+
+        self.faded(m.views[View::Hover as usize].x, cx, cy, || {
+            let l = left;
+            self.time(m, l + 67.0, TOP + 36.0, 34.0, &self.r.fonts.big);
+            self.text(&m.clock.weekday, &self.r.fonts.strong, rect(l + 132.0, TOP + 17.0, 118.0, 20.0), WHITE);
+            self.text(&m.clock.date, &self.r.fonts.small, rect(l + 132.0, TOP + 36.0, 118.0, 20.0), DIM);
+            let b = m.badge.x.clamp(0.0, 1.0);
+            if b > 0.01 {
+                self.telegram(l + 31.0, TOP + 88.0, 10.0, b);
+                let color = D2D1_COLOR_F { a: b, ..WHITE };
+                let line = format!("Новых сообщений: {count}");
+                self.text(&line, &self.r.fonts.small, rect(l + 50.0, TOP + 77.0, 190.0, 22.0), color);
+            }
+        });
+
+        if let Some(n) = &m.note {
+            self.faded(m.views[View::Note as usize].x, cx, cy, || {
+                let l = left;
+                self.telegram(l + 37.0, cy, 20.0, m.icon.x);
+                let block = 20.0 + n.lines as f32 * BODY_LINE;
+                let y = cy - block / 2.0 - 1.0;
+                self.text(&n.title, &self.r.fonts.strong, rect(l + NOTE_TEXT_X, y, NOTE_TEXT_W, 20.0), WHITE);
+                if n.lines > 0 {
+                    let r = rect(l + NOTE_TEXT_X, y + 21.0, NOTE_TEXT_W, n.lines as f32 * BODY_LINE);
+                    self.text(&n.body, &self.r.fonts.body, r, rgba(1.0, 1.0, 1.0, 0.78));
+                }
+            });
+        }
+        rt.PopAxisAlignedClip();
+        rt.SetTransform(&Matrix3x2::identity());
+    }
+}
+
+/// Бумажный самолётик в сетке 24×24: смещения относительно текущей точки, как `l`/`c` в SVG.
+fn plane(d2d: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
+    const OPS: &[&[f32]] = &[
+        &[0.28, -4.23],
+        &[7.68, -6.92],
+        &[0.34, -0.31, -0.07, -0.46, -0.52, -0.19],
+        &[-9.48, 5.99],
+        &[-4.1, -1.3],
+        &[-0.88, -0.25, -0.89, -0.86, 0.2, -1.3],
+        &[15.97, -6.16],
+        &[0.73, -0.33, 1.43, 0.18, 1.15, 1.3],
+        &[-2.72, 12.81],
+        &[-0.19, 0.91, -0.74, 1.13, -1.5, 0.71],
+        &[-4.14, -3.06],
+        &[-1.99, 1.93],
+        &[-0.23, 0.23, -0.42, 0.42, -0.83, 0.42],
+    ];
+    unsafe {
+        let geometry = d2d.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        let (mut x, mut y) = (9.78, 18.65);
+        sink.BeginFigure(vec2(x, y), D2D1_FIGURE_BEGIN_FILLED);
+        for op in OPS {
+            let at = |i: usize| vec2(x + op[i], y + op[i + 1]);
+            let end = at(op.len() - 2);
+            if op.len() == 2 {
+                sink.AddLine(end);
+            } else {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(0), point2: at(2), point3: end });
+            }
+            (x, y) = (end.X, end.Y);
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geometry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Рендерит основные состояния. С OSTROV_SHOTS=<папка> складывает туда сырые BGRA-кадры.
+    #[test]
+    fn renders_every_state() {
+        let mut r = Renderer::new(192).unwrap();
+        let clock = |t: &str| Clock { time: t.into(), weekday: "Четверг".into(), date: "31 декабря".into() };
+        let note = |r: &Renderer, body: &str| {
+            let (body, lines) = r.fit(body);
+            Note { title: "Аня".into(), body, action: Action::OpenTelegram, lines }
+        };
+        let mut shots: Vec<(&str, Model)> = Vec::new();
+        let mut add = |name, f: &dyn Fn(&mut Model), frames: Option<u32>| {
+            let mut m = Model::new(clock("14:39"));
+            m.snap();
+            f(&mut m);
+            match frames {
+                Some(n) => (0..n).for_each(|_| {
+                    m.animate(1.0 / 60.0);
+                }),
+                None => m.snap(),
+            }
+            shots.push((name, m));
+        };
+        let short = note(&r, "Го в кино вечером? 🍿");
+        let long = note(&r, "Смотри, я посчитала билеты и отель на все даты, выходит дешевле, если поехать в среду, а вернуться уже в понедельник утром, как думаешь?");
+        assert_eq!((short.lines, long.lines), (1, 2));
+        assert!(long.body.ends_with('…') && r.fit(&long.body).1 == 2);
+        assert_eq!(r.fit(&long.body).0, long.body, "обрезанный текст должен влезать в две строки");
+        assert_eq!(r.fit("").1, 0);
+        let hover = |m: &mut Model| {
+            m.set_pointer(true, 0.0);
+            m.tick(1.0);
+        };
+        add("1-clock", &|_| (), None);
+        add("2-unread", &|m| m.set_unread(3), None);
+        add("3-roll", &|m| m.set_clock(clock("14:40")), Some(9));
+        add("4-hover", &hover, None);
+        add("5-hover-unread", &|m| { m.set_unread(3); hover(m) }, None);
+        add("6-note", &|m| m.push(short.clone(), 0.0), None);
+        add("7-note-long", &|m| m.push(long.clone(), 0.0), None);
+        add("8-note-mid1", &|m| m.push(short.clone(), 0.0), Some(5));
+        add("9-note-mid2", &|m| m.push(short.clone(), 0.0), Some(11));
+
+        let tuck = |m: &mut Model| m.set_tucked(true);
+        let peek = |m: &mut Model| {
+            m.set_tucked(true);
+            m.set_pointer(true, 0.0);
+        };
+        add("a-tucked", &tuck, None);
+        add("b-tucked-hover", &peek, None);
+        add("c-tucked-unread", &|m| { m.set_unread(3); tuck(m) }, None);
+        add("d-tucked-unread-hover", &|m| { m.set_unread(3); peek(m) }, None);
+
+        let size = r.size();
+        let save = |name: &str, px: &[u8], alpha: f32| {
+            if let Ok(dir) = std::env::var("OSTROV_SHOTS") {
+                let px: Vec<u8> = px.iter().map(|&b| (b as f32 * alpha) as u8).collect();
+                std::fs::write(format!("{dir}/{name}.{}x{}.bgra", size.cx, size.cy), px).unwrap();
+            }
+        };
+        for (name, m) in &shots {
+            r.paint(m).unwrap();
+            let px = r.pixels();
+            let alpha = |x: f32, y: f32| px[((y * 2.0) as i32 * size.cx + (x * 2.0) as i32) as usize * 4 + 3];
+            assert_eq!(alpha(1.0, 1.0), 0, "{name}: угол должен быть прозрачным");
+            if m.tucked() {
+                assert_eq!(alpha(CANVAS_W / 2.0, 1.0), 255, "{name}: полоска не видна");
+                assert_eq!(alpha(CANVAS_W / 2.0, 16.0), 0, "{name}: торчит слишком сильно");
+                save(name, px, m.alpha.x);
+                continue;
+            }
+            assert_eq!(alpha(CANVAS_W / 2.0, TOP + 4.0), 255, "{name}: островок не нарисован");
+            // Посреди перехода тексты полупрозрачны, яркими они обязаны быть только в конечных кадрах.
+            let bright = if name.contains("mid") { 40 } else { 200 };
+            assert!(px.chunks(4).any(|p| p[0] > bright && p[1] > bright && p[2] > bright), "{name}: нет текста");
+            save(name, px, 1.0);
+        }
+    }
+}

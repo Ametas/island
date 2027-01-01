@@ -1,0 +1,33 @@
+name: Сборка
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Тесты
+        run: cargo test --locked
+      - name: Сборка
+        run: cargo build --release --locked
+      - name: Запуск и расход памяти
+        shell: pwsh
+        run: |
+          $p = Start-Process target\release\ostrov.exe -PassThru
+          Start-Sleep 10
+          $p.Refresh()
+          if ($p.HasExited) { throw "Островок упал при запуске, код $($p.ExitCode)" }
+          "Private: {0:N1} МБ, Working set: {1:N1} МБ, CPU: {2:N2} с" -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), $p.TotalProcessorTime.TotalSeconds
+          Stop-Process $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ostrov
+          path: target/release/ostrov.exe
+          if-no-files-found: error
