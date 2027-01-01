@@ -35,6 +35,9 @@ const CYAN: D2D1_COLOR_F = rgba(0.38, 0.82, 0.90, 1.0);
 const YELLOW: D2D1_COLOR_F = rgba(0.98, 0.82, 0.36, 1.0);
 const RED: D2D1_COLOR_F = rgba(1.0, 0.36, 0.34, 1.0);
 
+const PILL_FONT: f32 = 12.5;
+const NET_FONT: f32 = 10.0;
+
 const NOTE_TEXT_X: f32 = 68.0;
 const NOTE_TEXT_W: f32 = NOTE_W - NOTE_TEXT_X - 20.0;
 const BODY_LINE: f32 = 18.0;
@@ -58,17 +61,28 @@ fn zoom(s: f32, cx: f32, cy: f32, dy: f32) -> Matrix3x2 {
     Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) + dy }
 }
 
+fn text_width(dwrite: &IDWriteFactory, font: &IDWriteTextFormat, s: &str) -> f32 {
+    unsafe {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let layout = dwrite.CreateTextLayout(&wide(s), font, 1000.0, 100.0);
+        let _ = layout.and_then(|l| l.GetMetrics(&mut m));
+        m.widthIncludingTrailingWhitespace
+    }
+}
+
 struct Fonts {
     clock: IDWriteTextFormat,
     big: IDWriteTextFormat,
     strong: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    count: IDWriteTextFormat,
+    /// Всё в свёрнутом виде, кроме сети: один размер и начертание.
+    pill: IDWriteTextFormat,
     body: IDWriteTextFormat,
     /// Цифры загрузки и пояснения к показателям.
     tiny: IDWriteTextFormat,
     /// Две строчки скорости сети в свёрнутом виде.
     net: IDWriteTextFormat,
+    net_value: IDWriteTextFormat,
     /// Проценты, прижатые вправо.
     percent: IDWriteTextFormat,
 }
@@ -100,6 +114,8 @@ pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     fonts: Fonts,
+    /// Ширина цифры и двоеточия в долях размера шрифта.
+    advances: (f32, f32),
     plane: ID2D1PathGeometry,
     dpi: u32,
     surface: Option<Surface>,
@@ -138,19 +154,23 @@ impl Renderer {
             let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
             let normal = DWRITE_FONT_WEIGHT_NORMAL;
             let fonts = Fonts {
-                clock: font(14.0, semi, true, false)?,
+                clock: font(PILL_FONT, semi, true, false)?,
                 big: font(34.0, semi, true, false)?,
                 strong: font(14.0, semi, false, false)?,
                 small: font(13.0, normal, false, false)?,
-                count: font(13.0, semi, true, false)?,
+                pill: font(PILL_FONT, semi, false, false)?,
                 body: font(13.0, normal, false, true)?,
                 tiny: font(11.5, normal, false, false)?,
-                net: font(9.5, normal, false, false)?,
+                net: font(NET_FONT, semi, false, false)?,
+                net_value: font(NET_FONT, semi, false, false)?,
                 percent: font(13.0, semi, false, false)?,
             };
             fonts.percent.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            fonts.net_value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            let advance = |s: &str| text_width(&dwrite, &fonts.pill, s) / PILL_FONT;
+            let advances = (advance("0"), advance(":"));
             let plane = plane(&d2d)?;
-            Ok(Self { d2d, dwrite, fonts, plane, dpi, surface: None })
+            Ok(Self { d2d, dwrite, fonts, advances, plane, dpi, surface: None })
         }
     }
 
@@ -159,6 +179,12 @@ impl Renderer {
             self.dpi = dpi;
             self.surface = None;
         }
+    }
+
+    /// Измеряет текст свёрнутого вида настоящим шрифтом.
+    pub fn measure(&self) -> Measure {
+        let (dwrite, pill, net) = (self.dwrite.clone(), self.fonts.pill.clone(), self.fonts.net.clone());
+        Box::new(move |s, small| text_width(&dwrite, if small { &net } else { &pill }, s))
     }
 
     pub fn dpi(&self) -> u32 {
@@ -294,17 +320,15 @@ impl Renderer {
     }
 }
 
-fn count(unread: usize) -> String {
-    if unread > 99 { "99+".into() } else { unread.to_string() }
-}
-
 /// Задержка и её цвет.
 fn delay(d: Delay) -> (String, D2D1_COLOR_F) {
-    match d {
-        Delay::Unknown => ("…".into(), DIM),
-        Delay::Failed => ("нет".into(), RED),
-        Delay::Ms(ms) => (ms.to_string(), if ms < 200 { GREEN } else if ms < 500 { YELLOW } else { RED }),
-    }
+    let color = match d {
+        Delay::Unknown => DIM,
+        Delay::Ms(ms) if ms < 200 => GREEN,
+        Delay::Ms(ms) if ms < 500 => YELLOW,
+        _ => RED,
+    };
+    (d.short(), color)
 }
 
 struct Painter<'a> {
@@ -354,6 +378,10 @@ impl Painter<'_> {
         self.s.rt.FillRoundedRectangle(&shape, &self.s.brush);
     }
 
+    unsafe fn pill_text(&self, s: &str, x: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.text(s, &self.r.fonts.pill, rect(x, cy - 10.0, 60.0, 20.0), color);
+    }
+
     /// Столбик загрузки с числом для свёрнутого вида.
     unsafe fn gauge(&self, x: f32, cy: f32, load: u32, color: D2D1_COLOR_F, alpha: f32) {
         const H: f32 = 14.0;
@@ -361,8 +389,7 @@ impl Painter<'_> {
         let fill = (H * load.min(100) as f32 / 100.0).max(3.5);
         self.bar(rect(x, cy - H / 2.0, 3.5, H), rgba(1.0, 1.0, 1.0, 0.16 * alpha));
         self.bar(rect(x, cy + H / 2.0 - fill, 3.5, fill), D2D1_COLOR_F { a: alpha, ..color });
-        let r = rect(x + 7.0, cy - 9.0, 32.0, 17.0);
-        self.text(&format!("{load}%"), &self.r.fonts.tiny, r, rgba(1.0, 1.0, 1.0, 0.85 * alpha));
+        self.pill_text(&format!("{load}%"), x + GAUGE_W, cy, rgba(1.0, 1.0, 1.0, alpha));
     }
 
     /// Свёрнутый вид: слева ЦП и память, потом время, справа сеть, прокси и новые сообщения.
@@ -370,43 +397,39 @@ impl Painter<'_> {
         // Содержимое гаснет раньше, чем схлопнется место, и соседи на него не наезжают.
         let p = |i: usize| (m.parts[i].x * 2.0 - 1.0).clamp(0.0, 1.0);
         // Каждая часть занимает место пропорционально тому, насколько она уже появилась.
-        let mut x = left + PILL_PAD;
-        let mut take = |w: f32| {
-            x += w;
-            x - w
-        };
-        let cell = |i: usize| PARTS[i].1 * m.parts[i].x;
+        let w = |i: usize| (m.sizes[i].x + GAP) * m.parts[i].x;
+        let cpu = left + PILL_PAD;
+        let ram = cpu + w(CPU);
+        let time = ram + w(RAM);
+        // Просвет у частей справа от времени стоит перед ними.
+        let net = time + m.time_w.x + GAP * m.parts[NET].x;
+        let proxy = time + m.time_w.x + w(NET) + GAP * m.parts[PROXY].x;
+        let chat = time + m.time_w.x + w(NET) + w(PROXY) + GAP * m.parts[CHAT].x;
 
-        let at = take(cell(CPU));
         if p(CPU) > 0.01 {
-            self.gauge(at, cy, m.compact.cpu, GREEN, p(CPU));
+            self.gauge(cpu, cy, m.compact.cpu, GREEN, p(CPU));
         }
-        let at = take(cell(RAM));
         if p(RAM) > 0.01 {
-            self.gauge(at, cy, m.compact.ram, VIOLET, p(RAM));
+            self.gauge(ram, cy, m.compact.ram, VIOLET, p(RAM));
         }
-        self.time(m, take(TIME_W) + TIME_W / 2.0, cy, 14.0, &self.r.fonts.clock);
-        let at = take(cell(NET));
+        self.time(m, time + m.time_w.x / 2.0, cy, PILL_FONT, &self.r.fonts.clock);
         if p(NET) > 0.01 {
-            let net = |s: String, y: f32| {
-                let r = rect(at + 4.0, y - 7.0, 46.0, 14.0);
-                self.text(&s, &self.r.fonts.net, r, rgba(1.0, 1.0, 1.0, 0.75 * p(NET)));
-            };
-            net(format!("↓ {}", m.compact.down), cy - 5.5);
-            net(format!("↑ {}", m.compact.up), cy + 5.5);
+            for (arrow, value, y) in [("↓", &m.compact.down, cy - 6.0), ("↑", &m.compact.up, cy + 6.0)] {
+                let r = rect(net, y - 7.0, m.sizes[NET].x, 14.0);
+                let color = rgba(1.0, 1.0, 1.0, p(NET));
+                self.text(arrow, &self.r.fonts.net, r, color);
+                self.text(value, &self.r.fonts.net_value, r, color);
+            }
         }
-        let at = take(cell(PROXY));
         if p(PROXY) > 0.01 {
-            self.flag(m.compact.country, at + 9.0, cy, 7.5, p(PROXY));
+            self.flag(m.compact.country, proxy + 7.5, cy, 7.5, p(PROXY));
             let (text, color) = delay(m.compact.delay.unwrap_or(Delay::Unknown));
-            let color = D2D1_COLOR_F { a: color.a * p(PROXY), ..color };
-            self.text(&text, &self.r.fonts.tiny, rect(at + 20.0, cy - 9.0, 36.0, 17.0), color);
+            self.pill_text(&text, proxy + FLAG_W, cy, D2D1_COLOR_F { a: color.a * p(PROXY), ..color });
         }
-        let at = take(cell(CHAT));
         if p(CHAT) > 0.01 {
-            self.telegram(at + 10.0, cy, 9.0, p(CHAT));
+            self.telegram(chat + 9.0, cy, 9.0, p(CHAT));
             let color = D2D1_COLOR_F { a: p(CHAT), ..LIGHT_BLUE };
-            self.text(&count(m.shown_unread.max(1)), &self.r.fonts.count, rect(at + 18.0, cy - 12.0, 27.0, 24.0), color);
+            self.pill_text(&count(m.shown_unread.max(1)), chat + CHAT_W, cy, color);
         }
     }
 
@@ -504,6 +527,11 @@ impl Painter<'_> {
         self.text("Свёрнутый вид", &self.r.fonts.strong, rect(l + 52.0, by - 11.0, 200.0, 22.0), WHITE);
 
         let (w, cy) = (m.pill_w(), TOP + PREVIEW_Y);
+        let mut base = Matrix3x2::default();
+        self.s.rt.GetTransform(&mut base);
+        // С длинными числами островок шире страницы: тогда предпросмотр чуть уменьшаем.
+        let fit = ((HOVER_W - 24.0) / w).min(1.0);
+        self.s.rt.SetTransform(&(zoom(fit, l + HOVER_W / 2.0, cy, 0.0) * base));
         let left = l + (HOVER_W - w) / 2.0;
         let pill = D2D1_ROUNDED_RECT { rect: rect(left, cy - 16.0, w, 32.0), radiusX: 16.0, radiusY: 16.0 };
         self.color(rgba(1.0, 1.0, 1.0, 0.06));
@@ -511,8 +539,9 @@ impl Painter<'_> {
         self.color(rgba(1.0, 1.0, 1.0, 0.16));
         self.s.rt.DrawRoundedRectangle(&pill, &self.s.brush, 1.0, None);
         self.pill_view(m, left, cy);
+        self.s.rt.SetTransform(&base);
 
-        for (i, (name, _)) in PARTS.iter().enumerate() {
+        for (i, name) in PARTS.iter().enumerate() {
             let y = TOP + TOGGLES_Y + TOGGLE_H * i as f32;
             if m.hit == Some(Hit::Toggle(i)) {
                 self.color(rgba(1.0, 1.0, 1.0, 0.06));
@@ -646,7 +675,7 @@ impl Painter<'_> {
 
     /// Время посимвольно: сменившиеся цифры прокручиваются снизу вверх.
     unsafe fn time(&self, m: &Model, cx: f32, cy: f32, size: f32, font: &IDWriteTextFormat) {
-        let cell = |c: char| size * if c.is_ascii_digit() { 0.56 } else if c == ':' { 0.28 } else { 0.7 };
+        let cell = |c: char| size * if c == ':' { self.r.advances.1 } else { self.r.advances.0 };
         let new: Vec<char> = m.clock.time.chars().collect();
         let old: Vec<char> = m.prev_time.chars().collect();
         let mut x = cx - new.iter().map(|&c| cell(c)).sum::<f32>() / 2.0;
@@ -801,6 +830,7 @@ mod tests {
         let mut shots: Vec<(&str, Model)> = Vec::new();
         let mut add = |name, f: &dyn Fn(&mut Model), frames: Option<u32>| {
             let mut m = Model::new(clock("14:39"));
+            m.set_measure(r.measure());
             m.snap();
             f(&mut m);
             match frames {
@@ -891,6 +921,12 @@ mod tests {
         add("i-settings", &|m| { dense(m); gear(m); m.hit = Some(Hit::Toggle(2)) }, None);
         add("j-settings-mid1", &|m| { dense(m); gear(m) }, Some(8));
         add("k-settings-mid2", &|m| { dense(m); gear(m); m.snap(); m.set_parts(0b10110) }, Some(7));
+        add("n-like-screenshot", &|m| {
+            dense(m);
+            m.set_clock(clock("0:53"));
+            m.set_parts(ALL_PARTS & !(1 << NET));
+            m.set_proxy(Some(server("Эстония", 44)));
+        }, None);
         add("l-slow", &|m| { dense(m); m.set_proxy(Some(server("Токио", 612))); }, None);
         add("m-unknown", &|m| { dense(m); m.set_proxy(Some(server("Сервер", 240))); }, None);
         add("b-tucked-hover", &peek, None);
@@ -919,6 +955,15 @@ mod tests {
             // Посреди перехода тексты полупрозрачны, яркими они обязаны быть только в конечных кадрах.
             let bright = if name.contains("mid") { 40 } else { 200 };
             assert!(px.chunks(4).any(|p| p[0] > bright && p[1] > bright && p[2] > bright), "{name}: нет текста");
+            if name.starts_with("n-") || name.starts_with("e-") || name.starts_with("f-") || name.starts_with("1-") {
+                // Отступы от содержимого до краёв островка: считаем по яркости средних строк.
+                let lit = |x: i32| (40..56).any(|y| px[((y * size.cx + x) * 4) as usize..][..3].iter().any(|&c| c > 70));
+                let (l, r) = ((size.cx - (m.w.x * 2.0) as i32) / 2 + 6, (size.cx + (m.w.x * 2.0) as i32) / 2 - 6);
+                let first = (l..r).find(|&x| lit(x)).unwrap() - l;
+                let last = r - (l..r).rev().find(|&x| lit(x)).unwrap();
+                println!("{name}: слева {first}, справа {last}");
+                assert!((first - last).abs() <= 5, "{name}: содержимое не по центру");
+            }
             save(name, px, 1.0);
         }
     }

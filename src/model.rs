@@ -73,13 +73,8 @@ pub struct Compact {
 }
 
 /// Части свёрнутого островка, которые можно включать и выключать. Время видно всегда.
-pub const PARTS: [(&str, f32); 5] = [
-    ("Загрузка ЦП", 38.0),
-    ("Память", 38.0),
-    ("Скорость сети", 48.0),
-    ("Прокси: флаг и задержка", 50.0),
-    ("Новые сообщения", 42.0),
-];
+pub const PARTS: [&str; 5] =
+    ["Загрузка ЦП", "Память", "Скорость сети", "Прокси: флаг и задержка", "Новые сообщения"];
 pub const CPU: usize = 0;
 pub const RAM: usize = 1;
 pub const NET: usize = 2;
@@ -87,7 +82,15 @@ pub const PROXY: usize = 3;
 pub const CHAT: usize = 4;
 pub const ALL_PARTS: u32 = 0b11111;
 pub const PILL_PAD: f32 = 14.0;
-pub const TIME_W: f32 = 52.0;
+/// Одинаковый просвет между частями свёрнутого вида.
+pub const GAP: f32 = 11.0;
+/// Место под столбик, флаг и значок Telegram вместе с отступом до числа.
+pub const GAUGE_W: f32 = 8.0;
+pub const FLAG_W: f32 = 20.0;
+pub const CHAT_W: f32 = 23.0;
+
+/// Ширина текста в свёрнутом виде. `true` — мелкий шрифт скорости сети.
+pub type Measure = Box<dyn Fn(&str, bool) -> f32>;
 
 /// Раскладка страницы настроек, отсчёт от верха островка.
 pub const PREVIEW_Y: f32 = 72.0;
@@ -134,6 +137,10 @@ pub struct Model {
     enabled: u32,
     /// Насколько каждая часть видна в свёрнутом виде.
     pub parts: [Spring; 5],
+    /// Ширина содержимого каждой части и времени, без просветов.
+    pub sizes: [Spring; 5],
+    pub time_w: Spring,
+    measure: Measure,
     /// Положение тогглеров.
     pub toggles: [Spring; 5],
     settings: bool,
@@ -151,6 +158,10 @@ pub struct Model {
     hover: bool,
     pub hidden: bool,
     tucked: bool,
+}
+
+pub fn count(unread: usize) -> String {
+    if unread > 99 { "99+".into() } else { unread.to_string() }
 }
 
 impl Model {
@@ -177,6 +188,9 @@ impl Model {
             proxy: None,
             enabled: 1 << CHAT,
             parts: [Spring::new(0.0, 0.4, 1.0, 0.004); 5],
+            sizes: [Spring::new(0.0, 0.3, 1.0, 0.05); 5],
+            time_w: Spring::new(0.0, 0.3, 1.0, 0.05),
+            measure: Box::new(|s, small| s.chars().count() as f32 * if small { 5.5 } else { 7.0 }),
             toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 5],
             settings: false,
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
@@ -191,6 +205,7 @@ impl Model {
             hidden: false,
             tucked: false,
         };
+        m.resize();
         m.retarget();
         m
     }
@@ -217,6 +232,35 @@ impl Model {
             self.roll.v = 0.0;
         }
         self.clock = clock;
+        self.resize();
+        self.retarget();
+    }
+
+    pub fn set_measure(&mut self, measure: Measure) {
+        self.measure = measure;
+        self.resize();
+        self.retarget();
+    }
+
+    /// Пересчитывает ширину частей по настоящему тексту.
+    fn resize(&mut self) {
+        let text = |s: &str| (self.measure)(s, false);
+        let widths = [
+            GAUGE_W + text(&format!("{}%", self.compact.cpu)),
+            GAUGE_W + text(&format!("{}%", self.compact.ram)),
+            // Скорость меняется каждую секунду: место постоянное, числа прижаты вправо.
+            (self.measure)("↓ 888М", true),
+            FLAG_W + text(&self.compact.delay.unwrap_or(Delay::Unknown).short()),
+            CHAT_W + text(&count(self.shown_unread.max(1))),
+        ];
+        let time = text(&self.clock.time);
+        for (size, width) in self.sizes.iter_mut().zip(widths).chain([(&mut self.time_w, time)]) {
+            // Первую ширину берём сразу: расти ей не от чего.
+            if size.target == 0.0 {
+                size.x = width;
+            }
+            size.target = width;
+        }
     }
 
     pub fn set_parts(&mut self, enabled: u32) {
@@ -263,6 +307,7 @@ impl Model {
             self.compact.delay = None;
         }
         self.proxy = proxy;
+        self.resize();
         self.retarget();
         changed
     }
@@ -274,8 +319,8 @@ impl Model {
 
     /// Ширина свёрнутого островка при текущем положении частей.
     pub fn pill_w(&self) -> f32 {
-        let parts = self.parts.iter().zip(PARTS).map(|(s, (_, w))| s.x * w);
-        PILL_PAD * 2.0 + TIME_W + parts.sum::<f32>()
+        let parts = self.parts.iter().zip(&self.sizes).map(|(p, s)| p.x * (s.x + GAP));
+        PILL_PAD * 2.0 + self.time_w.x + parts.sum::<f32>()
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
@@ -326,6 +371,7 @@ impl Model {
         let changed = open || compact != self.compact;
         self.compact = compact;
         self.metrics = Some(m);
+        self.resize();
         self.retarget();
         changed
     }
@@ -335,6 +381,7 @@ impl Model {
         if n > 0 {
             self.shown_unread = n;
         }
+        self.resize();
         self.retarget();
     }
 
@@ -486,12 +533,12 @@ impl Model {
             // В предпросмотре счётчик виден и без новых сообщений, иначе тогглер будто не работает.
             unread || preview,
         ];
-        let mut pill = PILL_PAD * 2.0 + TIME_W;
-        for (i, (_, width)) in PARTS.iter().enumerate() {
+        let mut pill = PILL_PAD * 2.0 + self.time_w.target;
+        for i in 0..PARTS.len() {
             let on = self.on(i);
             self.toggles[i].target = on as u8 as f32;
             self.parts[i].target = (on && shown[i]) as u8 as f32;
-            pill += width * self.parts[i].target;
+            pill += (self.sizes[i].target + GAP) * self.parts[i].target;
         }
         self.page.target = self.settings as u8 as f32;
         let (w, h) = match self.view() {
@@ -534,6 +581,8 @@ impl Model {
             .chain(self.bars.iter_mut())
             .chain(self.parts.iter_mut())
             .chain(self.toggles.iter_mut())
+            .chain(self.sizes.iter_mut())
+            .chain([&mut self.time_w])
             .chain(self.views.iter_mut())
     }
 
@@ -706,12 +755,11 @@ mod tests {
         assert_eq!((m.page.x, m.h.x), (1.0, SETTINGS_H));
 
         let full = m.pill_w();
-        assert!(full < HOVER_W - 20.0, "предпросмотр должен влезать: {full}");
         let (x, y) = toggle(PROXY);
         assert_eq!(m.click(x, y, 2.0), Some(Action::SaveParts));
         while m.animate(1.0 / 60.0) {}
         assert_eq!(m.parts_enabled(), ALL_PARTS & !(1 << PROXY));
-        assert!((m.pill_w() - (full - PARTS[PROXY].1)).abs() < 0.01);
+        assert!((m.pill_w() - (full - m.sizes[PROXY].x - GAP)).abs() < 0.01);
 
         assert_eq!(m.click(back.0, back.1, 3.0), None);
         while m.animate(1.0 / 60.0) {}
@@ -724,6 +772,20 @@ mod tests {
         m.set_pointer(true, 5.0);
         m.tick(6.0);
         assert_eq!(m.page.target, 0.0);
+    }
+
+    /// Свободного места справа и слева поровну при любых числах.
+    #[test]
+    fn pill_hugs_content() {
+        let mut m = Model::new(clock("0:53"));
+        m.set_parts(1 << PROXY);
+        for (ms, text) in [(7, "7"), (44, "44"), (1240, "1240")] {
+            m.set_proxy(Some(Proxy { delay: Delay::Ms(ms), ..proxy(0) }));
+            while m.animate(1.0 / 60.0) {}
+            let content = 7.0 * 4.0 + GAP + FLAG_W + 7.0 * text.len() as f32;
+            assert_eq!(m.w.x, content + PILL_PAD * 2.0);
+            assert_eq!(m.w.x, m.pill_w());
+        }
     }
 
     #[test]

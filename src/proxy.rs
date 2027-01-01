@@ -35,6 +35,16 @@ pub enum Delay {
     Failed,
 }
 
+impl Delay {
+    pub fn short(self) -> String {
+        match self {
+            Self::Unknown => "…".into(),
+            Self::Ms(ms) => ms.to_string(),
+            Self::Failed => "нет".into(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Proxy {
     pub name: String,

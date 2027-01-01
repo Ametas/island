@@ -250,6 +250,7 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>, watcher: proxy::Watcher) ->
     let (mut area, dpi) = placement();
     let mut renderer = Renderer::new(dpi)?;
     let mut model = Model::new(read_clock().0);
+    model.set_measure(renderer.measure());
     model.set_parts(load_parts());
     let mut sampler = Sampler::default();
     let mut next_sample = 0.0;
