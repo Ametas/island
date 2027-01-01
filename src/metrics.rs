@@ -255,9 +255,18 @@ unsafe fn gpu(luid: LUID) -> Option<GpuCounters> {
     for i in 0..info.NbSegments.min(32) {
         let Some(r) = query(D3DKMT_QUERYSTATISTICS_SEGMENT, &|u| u.QuerySegment.SegmentId = i) else { continue };
         let s = r.SegmentInformation;
-        let m = if s.Aperture != 0 { &mut shared } else { &mut own };
-        m.used += s.BytesResident;
-        m.total += s.CommitLimit;
+        // У программных адаптеров лимит бывает «бесконечным», такие сегменты ничего не значат.
+        if s.CommitLimit > 1 << 44 {
+            continue;
+        }
+        if s.Aperture != 0 {
+            shared.used += s.BytesResident;
+            // Сегменты общей памяти делят одну и ту же оперативку, складывать их лимиты нельзя.
+            shared.total = shared.total.max(s.CommitLimit);
+        } else {
+            own.used += s.BytesResident;
+            own.total += s.CommitLimit;
+        }
     }
     let memory = if own.total >= 1 << 29 { own } else { shared };
     // Программный адаптер Windows без движков нам не интересен.

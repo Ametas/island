@@ -373,7 +373,7 @@ impl Painter<'_> {
 
     /// Показатели в раскрытом виде.
     unsafe fn metrics(&self, m: &Model, l: f32, mut y: f32) {
-        const TEXT_X: f32 = 72.0;
+        const TEXT_X: f32 = 77.0;
         let right = HOVER_W - 22.0;
         let fonts = &self.r.fonts;
         let Some(x) = &m.metrics else { return };
