@@ -473,7 +473,7 @@ mod tests {
         let clock = |t: &str| Clock { time: t.into(), weekday: "Четверг".into(), date: "31 декабря".into() };
         let note = |r: &Renderer, body: &str| {
             let (body, lines) = r.fit(body);
-            Note { title: "Аня".into(), body, action: Action::OpenTelegram, lines }
+            Note { title: "Аня".into(), body, action: Action::OpenTelegram, app: Default::default(), lines }
         };
         let mut shots: Vec<(&str, Model)> = Vec::new();
         let mut add = |name, f: &dyn Fn(&mut Model), frames: Option<u32>| {

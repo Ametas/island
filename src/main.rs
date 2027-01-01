@@ -4,10 +4,14 @@
 compile_error!("Островок собирается только под Windows, например: --target x86_64-pc-windows-gnu");
 
 mod anim;
+mod banners;
+mod client;
 mod model;
 mod render;
 mod telegram;
 
+use banners::Banners;
+use client::App;
 use model::{Action, Clock, Model, Note};
 use render::Renderer;
 use std::{cell::RefCell, sync::mpsc, time::Instant};
@@ -26,7 +30,7 @@ use windows::{
             WinRT::{RoInitialize, RO_INIT_SINGLETHREADED},
         },
         UI::{
-            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW,
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
     },
@@ -122,15 +126,12 @@ fn animations_enabled() -> bool {
     on.as_bool()
 }
 
-fn open(action: Action) {
-    let url = match action {
-        Action::OpenTelegram => w!("tg://"),
-        Action::OpenPrivacySettings => w!("ms-settings:privacy-notifications"),
-    };
-    unsafe {
-        // Клик пришёл нам, поэтому право вывести окно вперёд передаём сами.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        ShellExecuteW(None, w!("open"), url, None, None, SW_SHOWNORMAL);
+fn open(action: Action, app: &App) {
+    match action {
+        Action::OpenTelegram => app.open(),
+        Action::OpenPrivacySettings => {
+            client::launch("ms-settings:privacy-notifications");
+        }
     }
 }
 
@@ -153,9 +154,10 @@ fn set_autostart(on: bool) {
 fn menu(hwnd: HWND) -> Result<i32> {
     unsafe {
         let menu = CreatePopupMenu()?;
-        let check = if autostart() { MF_CHECKED } else { MF_UNCHECKED };
+        let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING, 1, w!("Тестовое уведомление"))?;
-        AppendMenuW(menu, MF_STRING | check, 2, w!("Запускать вместе с Windows"))?;
+        AppendMenuW(menu, MF_STRING | check(Banners::default().hidden()), 4, w!("Скрывать баннеры Telegram в Windows"))?;
+        AppendMenuW(menu, MF_STRING | check(autostart()), 2, w!("Запускать вместе с Windows"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(menu, MF_STRING, 3, w!("Выход"))?;
         let mut p = POINT::default();
@@ -238,7 +240,7 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                 Input::Pointer(inside) => model.set_pointer(inside, now),
                 Input::Click => {
                     if let Some(action) = model.click(now) {
-                        open(action);
+                        open(action, &model.app);
                     }
                 }
                 Input::MiddleClick => model.set_tucked(!model.tucked()),
@@ -252,11 +254,15 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                 Input::Menu => match menu(hwnd)? {
                     1 => {
                         let (body, lines) = renderer.fit("Так будут выглядеть сообщения из Telegram 👋");
-                        let note = Note { title: "Островок".into(), body, action: Action::OpenTelegram, lines };
+                        let note = Note { title: "Островок".into(), body, action: Action::OpenTelegram, app: App::default(), lines };
                         model.set_tucked(false);
                         model.push(note, start.elapsed().as_secs_f64());
                     }
                     2 => set_autostart(!autostart()),
+                    4 => {
+                        let banners = Banners::default();
+                        banners.set_hidden(!banners.hidden());
+                    }
                     3 => DestroyWindow(hwnd)?,
                     _ => {}
                 },
@@ -277,7 +283,12 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                     model.push(n, now);
                     raise();
                 }
-                Event::Unread(n) => model.set_unread(n),
+                Event::Unread(n, app) => {
+                    model.set_unread(n);
+                    if let Some(app) = app {
+                        model.app = app;
+                    }
+                }
                 Event::Fullscreen(on) => model.set_hidden(on),
             }
         }

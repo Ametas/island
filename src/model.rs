@@ -1,6 +1,6 @@
 //! Состояние островка без единого вызова WinAPI: что показываем, какого размера и когда проснуться.
 
-use crate::anim::Spring;
+use crate::{anim::Spring, client::App};
 use std::collections::VecDeque;
 
 pub const CANVAS_W: f32 = 410.0;
@@ -38,6 +38,7 @@ pub struct Note {
     pub title: String,
     pub body: String,
     pub action: Action,
+    pub app: App,
     /// Сколько строк занимает текст (0–2), считает рендер.
     pub lines: u8,
 }
@@ -50,6 +51,8 @@ pub struct Clock {
 }
 
 pub struct Model {
+    /// Клиент, который откроет клик.
+    pub app: App,
     pub clock: Clock,
     pub prev_time: String,
     pub roll: Spring,
@@ -82,6 +85,7 @@ impl Model {
     pub fn new(clock: Clock) -> Self {
         let presence = |x| Spring::new(x, 0.34, 1.0, 0.004);
         let mut m = Self {
+            app: App::default(),
             prev_time: clock.time.clone(),
             clock,
             roll: Spring::new(1.0, 0.5, 0.8, 0.004),
@@ -240,6 +244,9 @@ impl Model {
         }
         if !self.note_live {
             if let Some(next) = self.queue.pop_front() {
+                if next.app.client.is_some() {
+                    self.app = next.app.clone();
+                }
                 self.note = Some(next);
                 self.note_shown = now;
                 self.note_live = true;
@@ -326,7 +333,7 @@ mod tests {
         Clock { time: t.into(), ..Default::default() }
     }
     fn note(t: &str) -> Note {
-        Note { title: t.into(), body: "текст".into(), action: Action::OpenTelegram, lines: 1 }
+        Note { title: t.into(), body: "текст".into(), action: Action::OpenTelegram, app: App::default(), lines: 1 }
     }
     fn title(m: &Model) -> &str {
         &m.note.as_ref().unwrap().title
