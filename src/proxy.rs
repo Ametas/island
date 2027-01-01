@@ -555,6 +555,20 @@ mod tests {
         });
     }
 
+    /// Запускается в CI рядом с настоящим mihomo: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn reads_real_mihomo() {
+        let pipes = pipes();
+        println!("каналы: {pipes:?}");
+        let (p, target) = pipes.iter().find_map(|p| read(p, true)).expect("mihomo не ответил");
+        let delay = test(&pipes[0], &target.unwrap());
+        println!("{p:#?}, задержка {delay:?}");
+        assert_eq!((p.name.as_str(), p.country), ("Берлин 2", Some(*b"DE")));
+        assert_eq!(p.others, [("YouTube".into(), "Амстердам 1".into())]);
+        assert!(matches!(delay, Delay::Ms(_)));
+    }
+
     #[test]
     fn talks_to_mihomo_over_pipe() {
         let name = format!(r"\\.\pipe\ostrov-test-{}", std::process::id());
