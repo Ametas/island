@@ -6,12 +6,14 @@ compile_error!("Островок собирается только под Window
 mod anim;
 mod banners;
 mod client;
+mod metrics;
 mod model;
 mod render;
 mod telegram;
 
 use banners::Banners;
 use client::App;
+use metrics::Sampler;
 use model::{Action, Clock, Model, Note};
 use render::Renderer;
 use std::{cell::RefCell, sync::mpsc, time::Instant};
@@ -40,6 +42,11 @@ use windows::{
 pub const WM_WAKE: u32 = WM_APP + 1;
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("Ostrov");
+const OWN_KEY: PCWSTR = w!(r"Software\Ostrov");
+const ONLY_CLOCK: PCWSTR = w!("OnlyClock");
+/// Как часто обновляем показатели и как скоро делаем второй замер после паузы, в секундах.
+const SAMPLE: f64 = 1.0;
+const SAMPLE_FIRST: f64 = 0.25;
 
 enum Input {
     Pointer(bool),
@@ -135,6 +142,23 @@ fn open(action: Action, app: &App) {
     }
 }
 
+/// Показатели в свёрнутом виде включены, пока их не выключили в меню.
+fn compact_metrics() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK, RRF_RT_REG_DWORD, None, None, None).is_err() }
+}
+
+fn set_compact_metrics(on: bool) {
+    unsafe {
+        if on {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK);
+        } else {
+            let one = 1u32;
+            let value = Some((&raw const one).cast());
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, ONLY_CLOCK, REG_DWORD.0, value, 4);
+        }
+    }
+}
+
 fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
@@ -156,6 +180,7 @@ fn menu(hwnd: HWND) -> Result<i32> {
         let menu = CreatePopupMenu()?;
         let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING, 1, w!("Тестовое уведомление"))?;
+        AppendMenuW(menu, MF_STRING | check(compact_metrics()), 5, w!("Показатели в свёрнутом виде"))?;
         AppendMenuW(menu, MF_STRING | check(Banners::default().hidden()), 4, w!("Скрывать баннеры Telegram в Windows"))?;
         AppendMenuW(menu, MF_STRING | check(autostart()), 2, w!("Запускать вместе с Windows"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
@@ -215,6 +240,10 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
     let (mut area, dpi) = placement();
     let mut renderer = Renderer::new(dpi)?;
     let mut model = Model::new(read_clock().0);
+    model.set_compact(compact_metrics());
+    let mut sampler = Sampler::default();
+    let mut next_sample = 0.0;
+    let mut sampled = None;
     let start = Instant::now();
     let mut animations = animations_enabled();
     let mut last_frame: Option<Instant> = None;
@@ -259,6 +288,10 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
                         model.push(note, start.elapsed().as_secs_f64());
                     }
                     2 => set_autostart(!autostart()),
+                    5 => {
+                        set_compact_metrics(!compact_metrics());
+                        model.set_compact(compact_metrics());
+                    }
                     4 => {
                         let banners = Banners::default();
                         banners.set_hidden(!banners.hidden());
@@ -297,6 +330,20 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
         model.set_clock(clock);
         model.tick(now);
 
+        let wants = model.wants_metrics();
+        if let Some(detail) = wants {
+            if now >= next_sample || wants != sampled {
+                next_sample = match sampler.sample(detail) {
+                    Some(m) => {
+                        dirty |= model.set_metrics(m);
+                        now + SAMPLE
+                    }
+                    None => now + SAMPLE_FIRST,
+                };
+            }
+        }
+        sampled = wants;
+
         if model.moving() || dirty {
             // После простоя первый кадр не должен «проглотить» всё время ожидания.
             let dt = last_frame.map_or(1.0 / 120.0, |t| t.elapsed().as_secs_f32().min(0.05));
@@ -326,7 +373,10 @@ unsafe fn run(hwnd: HWND, rx: mpsc::Receiver<Event>) -> Result<()> {
         } else {
             // Полный покой: поток спит до ввода, события или смены минуты.
             last_frame = None;
-            let wait = model.deadline().map_or(next_minute, |d| (d - now).min(next_minute));
+            let mut wait = model.deadline().map_or(next_minute, |d| (d - now).min(next_minute));
+            if wants.is_some() {
+                wait = wait.min(next_sample - now);
+            }
             let ms = (wait.max(0.0) * 1000.0).ceil() as u32;
             MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }

@@ -1,7 +1,10 @@
 //! Рисование: программный Direct2D в обычный DIB. Без D3D-устройства драйвер видеокарты
 //! не загружается в процесс, а это главная статья расхода памяти у таких виджетов.
 
-use crate::model::*;
+use crate::{
+    metrics::{of, size, uptime},
+    model::*,
+};
 use std::cell::Cell;
 use windows::{
     core::*,
@@ -23,6 +26,12 @@ const WHITE: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 1.0);
 const DIM: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 0.58);
 const BLUE: D2D1_COLOR_F = rgba(0.16, 0.64, 0.93, 1.0);
 const LIGHT_BLUE: D2D1_COLOR_F = rgba(0.42, 0.78, 1.0, 1.0);
+
+const GREEN: D2D1_COLOR_F = rgba(0.36, 0.86, 0.56, 1.0);
+const VIOLET: D2D1_COLOR_F = rgba(0.69, 0.58, 1.0, 1.0);
+const ORANGE: D2D1_COLOR_F = rgba(1.0, 0.68, 0.34, 1.0);
+const CYAN: D2D1_COLOR_F = rgba(0.38, 0.82, 0.90, 1.0);
+const RED: D2D1_COLOR_F = rgba(1.0, 0.36, 0.34, 1.0);
 
 const NOTE_TEXT_X: f32 = 68.0;
 const NOTE_TEXT_W: f32 = NOTE_W - NOTE_TEXT_X - 20.0;
@@ -52,6 +61,12 @@ struct Fonts {
     small: IDWriteTextFormat,
     count: IDWriteTextFormat,
     body: IDWriteTextFormat,
+    /// Цифры загрузки и пояснения к показателям.
+    tiny: IDWriteTextFormat,
+    /// Две строчки скорости сети в свёрнутом виде.
+    net: IDWriteTextFormat,
+    /// Проценты, прижатые вправо.
+    percent: IDWriteTextFormat,
 }
 
 /// Поверхность под текущий DPI.
@@ -123,7 +138,11 @@ impl Renderer {
                 small: font(13.0, normal, false, false)?,
                 count: font(13.0, semi, true, false)?,
                 body: font(13.0, normal, false, true)?,
+                tiny: font(11.5, normal, false, false)?,
+                net: font(9.5, normal, false, false)?,
+                percent: font(13.0, semi, false, false)?,
             };
+            fonts.percent.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             let plane = plane(&d2d)?;
             Ok(Self { d2d, dwrite, fonts, plane, dpi, surface: None })
         }
@@ -309,6 +328,110 @@ impl Painter<'_> {
         self.s.rt.SetTransform(&base);
     }
 
+    unsafe fn bar(&self, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        let radius = (r.right - r.left).min(r.bottom - r.top) / 2.0;
+        self.color(color);
+        let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+        self.s.rt.FillRoundedRectangle(&shape, &self.s.brush);
+    }
+
+    /// Столбик загрузки с числом для свёрнутого вида.
+    unsafe fn gauge(&self, x: f32, cy: f32, load: u32, color: D2D1_COLOR_F, alpha: f32) {
+        const H: f32 = 14.0;
+        let color = if load >= 90 { RED } else { color };
+        let fill = (H * load.min(100) as f32 / 100.0).max(3.5);
+        self.bar(rect(x, cy - H / 2.0, 3.5, H), rgba(1.0, 1.0, 1.0, 0.16 * alpha));
+        self.bar(rect(x, cy + H / 2.0 - fill, 3.5, fill), D2D1_COLOR_F { a: alpha, ..color });
+        let r = rect(x + 7.0, cy - 9.0, 32.0, 17.0);
+        self.text(&format!("{load}%"), &self.r.fonts.tiny, r, rgba(1.0, 1.0, 1.0, 0.85 * alpha));
+    }
+
+    /// Свёрнутый вид: слева ЦП и память, по центру время, справа сеть и новые сообщения.
+    unsafe fn clock_view(&self, m: &Model, left: f32, w: f32, cy: f32, count: &str) {
+        let d = m.dense.x.clamp(0.0, 1.0);
+        let simple = left + w / 2.0;
+        self.time(m, simple + (left + 112.0 - simple) * d, cy, 14.0, &self.r.fonts.clock);
+        if d > 0.01 {
+            self.gauge(left + 13.0, cy, m.compact.cpu, GREEN, d);
+            self.gauge(left + 51.0, cy, m.compact.ram, VIOLET, d);
+            let net = |s: String, y: f32| {
+                let r = rect(left + 146.0, y - 7.0, 46.0, 14.0);
+                self.text(&s, &self.r.fonts.net, r, rgba(1.0, 1.0, 1.0, 0.75 * d));
+            };
+            net(format!("↓ {}", m.compact.down), cy - 5.5);
+            net(format!("↑ {}", m.compact.up), cy + 5.5);
+        }
+        let b = m.badge.x.max(0.0);
+        if b > 0.01 {
+            let icon = if d > 0.5 { left + 203.0 } else { left + 17.0 };
+            self.telegram(icon, cy, 9.0, b);
+            let color = D2D1_COLOR_F { a: b.min(1.0), ..LIGHT_BLUE };
+            let (x, w) = if d > 0.5 { (left + 210.0, 26.0) } else { (left + w - 35.0, 32.0) };
+            self.text(count, &self.r.fonts.count, rect(x, cy - 12.0, w, 24.0), color);
+        }
+    }
+
+    /// Показатели в раскрытом виде.
+    unsafe fn metrics(&self, m: &Model, l: f32, mut y: f32) {
+        const TEXT_X: f32 = 72.0;
+        let right = HOVER_W - 22.0;
+        let fonts = &self.r.fonts;
+        let Some(x) = &m.metrics else { return };
+        let none = || if x.detail.is_some() { "Нет данных" } else { "…" }.to_string();
+        let gpu = x.detail.as_ref().and_then(|d| d.gpu);
+        let detail = |f: &dyn Fn(&crate::metrics::Detail) -> String| x.detail.as_ref().map_or_else(none, f);
+        let rows: [(&str, D2D1_COLOR_F, Vec<String>); 5] = [
+            ("ЦП", GREEN, vec![format!("Процессов {}, работает {}", x.processes, uptime(x.uptime))]),
+            (
+                "Память",
+                VIOLET,
+                vec![
+                    format!("{}, свободно {}", of(x.ram_used, x.ram_total), size((x.ram_total - x.ram_used) as f64)),
+                    format!("Кэш {}, выделено {}", size(x.cache as f64), of(x.commit, x.commit_limit)),
+                ],
+            ),
+            (
+                "ГП",
+                ORANGE,
+                vec![gpu.map_or_else(none, |g| {
+                    format!("{} {}", if g.shared { "Общая память" } else { "Видеопамять" }, of(g.used, g.total))
+                })],
+            ),
+            (
+                "Диск",
+                CYAN,
+                vec![
+                    detail(&|d| format!("Чтение {}/с, запись {}/с", size(d.read), size(d.write))),
+                    detail(&|d| format!("На C: свободно {}", of(d.free, d.size))),
+                ],
+            ),
+            ("Сеть", WHITE, vec![format!("Принято {}, отдано {}", size(x.received as f64), size(x.sent as f64))]),
+        ];
+        for (i, (name, color, lines)) in rows.iter().enumerate() {
+            self.text(name, &fonts.small, rect(l + 22.0, y, TEXT_X - 24.0, 18.0), WHITE);
+            if let Some(bar) = m.bars.get(i) {
+                let load = bar.x.clamp(0.0, 100.0);
+                let color = if load >= 90.0 { RED } else { *color };
+                let w = right - TEXT_X - 48.0;
+                self.bar(rect(l + TEXT_X, y + 7.0, w, 5.0), rgba(1.0, 1.0, 1.0, 0.14));
+                self.bar(rect(l + TEXT_X, y + 7.0, (w * load / 100.0).max(5.0), 5.0), color);
+                let r = rect(l + right - 44.0, y, 44.0, 18.0);
+                self.text(&format!("{:.0}%", bar.target), &fonts.percent, r, WHITE);
+            } else {
+                let half = (right - TEXT_X) / 2.0;
+                let speed = |s: String, x: f32| self.text(&s, &fonts.small, rect(l + x, y, half, 18.0), WHITE);
+                speed(format!("↓ {}/с", size(x.down)), TEXT_X);
+                speed(format!("↑ {}/с", size(x.up)), TEXT_X + half);
+            }
+            y += 18.0;
+            for line in lines {
+                self.text(line, &fonts.tiny, rect(l + TEXT_X, y, right - TEXT_X, 15.0), DIM);
+                y += 15.0;
+            }
+            y += 4.0;
+        }
+    }
+
     unsafe fn telegram(&self, cx: f32, cy: f32, radius: f32, scale: f32) {
         let r = radius * scale;
         if r < 0.5 {
@@ -383,13 +506,7 @@ impl Painter<'_> {
         let count = if m.shown_unread > 99 { "99+".to_string() } else { m.shown_unread.to_string() };
 
         self.faded(m.views[View::Clock as usize].x, cx, cy, || {
-            self.time(m, cx, cy, 14.0, &self.r.fonts.clock);
-            let b = m.badge.x.max(0.0);
-            if b > 0.01 {
-                self.telegram(left + 17.0, cy, 9.0, b);
-                let color = D2D1_COLOR_F { a: b.min(1.0), ..LIGHT_BLUE };
-                self.text(&count, &self.r.fonts.count, rect(left + w - 35.0, cy - 12.0, 32.0, 24.0), color);
-            }
+            self.clock_view(m, left, w, cy, &count);
         });
 
         self.faded(m.views[View::Hover as usize].x, cx, cy, || {
@@ -397,12 +514,14 @@ impl Painter<'_> {
             self.time(m, l + 67.0, TOP + 36.0, 34.0, &self.r.fonts.big);
             self.text(&m.clock.weekday, &self.r.fonts.strong, rect(l + 132.0, TOP + 17.0, 118.0, 20.0), WHITE);
             self.text(&m.clock.date, &self.r.fonts.small, rect(l + 132.0, TOP + 36.0, 118.0, 20.0), DIM);
+            self.metrics(m, l, TOP + HEADER_H - 4.0);
             let b = m.badge.x.clamp(0.0, 1.0);
             if b > 0.01 {
-                self.telegram(l + 31.0, TOP + 88.0, 10.0, b);
+                let y = TOP + HEADER_H + METRICS_H + 9.0;
+                self.telegram(l + 31.0, y, 10.0, b);
                 let color = D2D1_COLOR_F { a: b, ..WHITE };
                 let line = format!("Новых сообщений: {count}");
-                self.text(&line, &self.r.fonts.small, rect(l + 50.0, TOP + 77.0, 190.0, 22.0), color);
+                self.text(&line, &self.r.fonts.small, rect(l + 50.0, y - 11.0, 190.0, 22.0), color);
             }
         });
 
@@ -465,6 +584,7 @@ fn plane(d2d: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{Detail, Gpu, Metrics};
 
     /// Рендерит основные состояния. С OSTROV_SHOTS=<папка> складывает туда сырые BGRA-кадры.
     #[test]
@@ -514,6 +634,37 @@ mod tests {
             m.set_pointer(true, 0.0);
         };
         add("a-tucked", &tuck, None);
+        let metrics = || Metrics {
+            cpu: 23.0,
+            ram: 61.0,
+            ram_used: 20_900_000_000,
+            ram_total: 34_200_000_000,
+            cache: 9_800_000_000,
+            commit: 27_000_000_000,
+            commit_limit: 39_500_000_000,
+            processes: 248,
+            uptime: 273_000,
+            down: 3_400_000.0,
+            up: 180_000.0,
+            received: 48_000_000_000,
+            sent: 2_100_000_000,
+            detail: Some(Detail {
+                gpu: Some(Gpu { load: 94.0, used: 3_100_000_000, total: 8_500_000_000, shared: false }),
+                disk: 7.0,
+                read: 12_600_000.0,
+                write: 850_000.0,
+                free: 181_000_000_000,
+                size: 511_000_000_000,
+            }),
+        };
+        let dense = |m: &mut Model| {
+            m.set_compact(true);
+            m.set_metrics(metrics());
+        };
+        add("e-dense", &dense, None);
+        add("f-dense-unread", &|m| { dense(m); m.set_unread(12) }, None);
+        add("g-metrics", &|m| { dense(m); hover(m) }, None);
+        add("h-metrics-unread", &|m| { dense(m); m.set_unread(3); hover(m) }, None);
         add("b-tucked-hover", &peek, None);
         add("c-tucked-unread", &|m| { m.set_unread(3); tuck(m) }, None);
         add("d-tucked-unread-hover", &|m| { m.set_unread(3); peek(m) }, None);

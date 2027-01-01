@@ -2,7 +2,7 @@ name: Сборка
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   pull_request:
   workflow_dispatch:
 
@@ -14,7 +14,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - run: cargo test --locked
+      - run: |
+          mkdir shots
+          cargo test --locked -- --nocapture
+        env:
+          OSTROV_SHOTS: ${{ github.workspace }}\shots
+      - uses: actions/upload-artifact@v6
+        with:
+          name: shots
+          path: shots
 
   build:
     runs-on: windows-latest
@@ -25,12 +33,34 @@ jobs:
       - name: Запуск и расход памяти
         shell: pwsh
         run: |
+          Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);'
           $p = Start-Process target\release\ostrov.exe -PassThru
-          Start-Sleep 10
-          $p.Refresh()
-          if ($p.HasExited) { throw "Островок упал при запуске, код $($p.ExitCode)" }
-          "Private: {0:N1} МБ, Working set: {1:N1} МБ, CPU: {2:N2} с" -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), $p.TotalProcessorTime.TotalSeconds
+          function Report($name) {
+            $before = $p.TotalProcessorTime.TotalSeconds
+            Start-Sleep 10
+            $p.Refresh()
+            if ($p.HasExited) { throw "Островок упал, код $($p.ExitCode)" }
+            "{0}: private {1:N1} МБ, working set {2:N1} МБ, CPU {3:N2} с за 10 с" -f $name, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalSeconds - $before)
+          }
+          function Shot($name) {
+            Add-Type -AssemblyName System.Drawing
+            $bmp = New-Object System.Drawing.Bitmap 420, 360
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($middle - 210, 0, 0, 0, $bmp.Size)
+            $bmp.Save("$PWD\$name.png")
+          }
+          $middle = [int]([Win.Api]::GetSystemMetrics(0) / 2)
+          [Win.Api]::SetCursorPos(5, 400) | Out-Null
+          Report "Запуск"
+          Report "Свёрнут"
+          Shot "live-compact"
+          [Win.Api]::SetCursorPos($middle, 24) | Out-Null
+          Report "Раскрыт"
+          Shot "live-open"
           Stop-Process $p
+      - uses: actions/upload-artifact@v6
+        with:
+          name: live
+          path: live-*.png
       - uses: actions/upload-artifact@v6
         with:
           name: ostrov

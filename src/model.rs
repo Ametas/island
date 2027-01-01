@@ -1,18 +1,26 @@
 //! Состояние островка без единого вызова WinAPI: что показываем, какого размера и когда проснуться.
 
-use crate::{anim::Spring, client::App};
+use crate::{
+    anim::Spring,
+    client::App,
+    metrics::{self, Metrics},
+};
 use std::collections::VecDeque;
 
 pub const CANVAS_W: f32 = 410.0;
-pub const CANVAS_H: f32 = 150.0;
+pub const CANVAS_H: f32 = 352.0;
 pub const TOP: f32 = 8.0;
 pub const NOTE_W: f32 = 372.0;
+pub const HOVER_W: f32 = 330.0;
+/// Высота часов и блока показателей в раскрытом виде.
+pub const HEADER_H: f32 = 74.0;
+pub const METRICS_H: f32 = 218.0;
 
-const HOVER_DELAY: f64 = 0.12;
+const HOVER_DELAY: f64 = 0.18;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
 const QUEUE_MAX: usize = 5;
-const HIDDEN_Y: f32 = -150.0;
+const HIDDEN_Y: f32 = -352.0;
 const PILL_H: f32 = 32.0;
 /// Сколько спрятанного островка торчит из-под края экрана: в покое и под курсором.
 const PEEK: f32 = 4.0;
@@ -50,6 +58,15 @@ pub struct Clock {
     pub date: String,
 }
 
+/// То, что видно в свёрнутом островке. Не изменилось — не перерисовываем.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Compact {
+    pub cpu: u32,
+    pub ram: u32,
+    pub down: String,
+    pub up: String,
+}
+
 pub struct Model {
     /// Клиент, который откроет клик.
     pub app: App,
@@ -70,6 +87,14 @@ pub struct Model {
     pub alpha: Spring,
     /// Подсветка спрятанного островка.
     pub glow: Spring,
+    pub metrics: Option<Metrics>,
+    pub compact: Compact,
+    /// Показывать ли показатели в свёрнутом виде.
+    compact_on: bool,
+    /// 0 — в свёрнутом виде только часы, 1 — ещё и показатели.
+    pub dense: Spring,
+    /// Полоски загрузки: ЦП, память, ГП, диск.
+    pub bars: [Spring; 4],
     queue: VecDeque<Note>,
     note_shown: f64,
     /// Уведомление на экране; `note` живёт дольше, чтобы успеть красиво исчезнуть.
@@ -100,6 +125,11 @@ impl Model {
             icon: Spring::new(1.0, 0.45, 0.55, 0.004),
             alpha: Spring::new(1.0, 0.3, 1.0, 0.004),
             glow: Spring::new(0.0, 0.3, 1.0, 0.004),
+            metrics: None,
+            compact: Compact::default(),
+            compact_on: false,
+            dense: Spring::new(0.0, 0.4, 1.0, 0.004),
+            bars: [Spring::new(0.0, 0.5, 1.0, 0.1); 4],
             queue: VecDeque::new(),
             note_shown: 0.0,
             note_live: false,
@@ -135,6 +165,46 @@ impl Model {
             self.roll.v = 0.0;
         }
         self.clock = clock;
+    }
+
+    pub fn set_compact(&mut self, on: bool) {
+        self.compact_on = on;
+        self.retarget();
+    }
+
+    /// Нужны ли сейчас показатели: `Some(true)` — вместе с диском и видеокартой.
+    pub fn wants_metrics(&self) -> Option<bool> {
+        match self.view() {
+            _ if self.hidden => None,
+            View::Hover => Some(true),
+            View::Clock if self.compact_on => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Возвращает `true`, если картинка изменилась.
+    pub fn set_metrics(&mut self, m: Metrics) -> bool {
+        let compact = Compact {
+            cpu: m.cpu.round() as u32,
+            ram: m.ram.round() as u32,
+            down: metrics::tiny(m.down),
+            up: metrics::tiny(m.up),
+        };
+        let d = m.detail.as_ref();
+        let loads = [m.cpu, m.ram, d.and_then(|d| d.gpu).map_or(0.0, |g| g.load), d.map_or(0.0, |d| d.disk)];
+        let open = self.view() == View::Hover;
+        for (bar, load) in self.bars.iter_mut().zip(loads) {
+            bar.target = load;
+            // В свёрнутом виде полосок не видно: незачем ради них крутить кадры каждую секунду.
+            if !open {
+                bar.snap();
+            }
+        }
+        let changed = open || compact != self.compact;
+        self.compact = compact;
+        self.metrics = Some(m);
+        self.retarget();
+        changed
     }
 
     pub fn set_unread(&mut self, n: usize) {
@@ -269,10 +339,20 @@ impl Model {
 
     fn retarget(&mut self) {
         let unread = self.unread > 0;
+        let dense = self.compact_on && self.metrics.is_some();
+        self.dense.target = dense as u8 as f32;
         let (w, h) = match self.view() {
-            View::Clock => (if unread { 130.0 } else { 80.0 }, PILL_H),
+            View::Clock => {
+                let w = match (dense, unread) {
+                    (false, false) => 80.0,
+                    (false, true) => 130.0,
+                    (true, false) => 196.0,
+                    (true, true) => 238.0,
+                };
+                (w, PILL_H)
+            }
             View::Tucked => (if self.hover { 112.0 } else { 88.0 }, PILL_H),
-            View::Hover => (258.0, if unread { 112.0 } else { 74.0 }),
+            View::Hover => (HOVER_W, HEADER_H + METRICS_H + if unread { 34.0 } else { 0.0 }),
             View::Note => {
                 let lines = self.note.as_ref().map_or(1, |n| n.lines);
                 (NOTE_W, [60.0, 70.0, 88.0][lines.min(2) as usize])
@@ -302,7 +382,8 @@ impl Model {
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
         [&mut self.w, &mut self.h, &mut self.y, &mut self.roll, &mut self.badge, &mut self.icon]
             .into_iter()
-            .chain([&mut self.alpha, &mut self.glow])
+            .chain([&mut self.alpha, &mut self.glow, &mut self.dense])
+            .chain(self.bars.iter_mut())
             .chain(self.views.iter_mut())
     }
 
@@ -403,6 +484,34 @@ mod tests {
         m.set_pointer(true, 2.0);
         m.tick(2.2);
         assert_eq!(m.view(), View::Hover);
+    }
+
+    #[test]
+    fn metrics_only_when_visible_and_changed() {
+        let mut m = Model::new(clock("10:00"));
+        assert_eq!(m.wants_metrics(), None);
+        m.set_compact(true);
+        assert_eq!(m.wants_metrics(), Some(false));
+        let load = |cpu| Metrics { cpu, ..Default::default() };
+        assert!(m.set_metrics(load(10.0)));
+        assert!(!m.set_metrics(load(10.3)), "на экране те же 10%");
+        assert!(m.set_metrics(load(11.0)));
+        while m.animate(1.0 / 60.0) {}
+        m.set_metrics(load(50.0));
+        assert!(!m.moving(), "в свёрнутом виде обновление не запускает анимацию");
+
+        m.set_unread(1);
+        m.set_pointer(true, 0.0);
+        m.tick(1.0);
+        assert_eq!(m.wants_metrics(), Some(true));
+        while m.animate(1.0 / 20.0) {
+            assert!(m.h.x + TOP < CANVAS_H && m.w.x < CANVAS_W);
+        }
+        m.set_tucked(true);
+        assert_eq!(m.wants_metrics(), None);
+        m.set_tucked(false);
+        m.set_hidden(true);
+        assert_eq!(m.wants_metrics(), None);
     }
 
     #[test]
