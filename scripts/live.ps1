@@ -126,15 +126,17 @@ Start-Sleep 2
 $shot = Get-Process ostrov | Where-Object Id -ne $p.Id
 Check 'скриншотер запустился' $shot
 "Скриншотер: private {0:N1} МБ на экране {1}x{2}" -f ($shot.PrivateMemorySize64/1MB), ([Win.Api]::GetSystemMetrics(0)), ([Win.Api]::GetSystemMetrics(1))
-Whole 'shot-window'
-Drag 200 250 700 550; Whole 'shot-selected'
-Drag 250 300 350 380
+MoveTo $middle 30; Start-Sleep 1; Whole 'shot-island'
+MoveTo 300 300; Start-Sleep 1; Whole 'shot-window'
+# Сначала рисуем по всему экрану, потом выделяем
+Keys 49; Start-Sleep -Milliseconds 400; Drag 250 300 350 380
 Keys 51; Drag 400 500 520 400
 Keys 52; Drag 560 300 660 380
 Keys 53; Drag 240 420 340 500
 Whole 'shot-drawn'
-Keys $ENTER; Start-Sleep 2
-Check 'скриншотер закрылся' $shot.HasExited
+Keys 9; Start-Sleep 1
+Drag 200 250 700 550; Start-Sleep 2
+Check 'скриншотер скопировал и закрылся сам' $shot.HasExited
 $image = [System.Windows.Forms.Clipboard]::GetImage()
 Check "в буфере картинка $($image.Width)x$($image.Height)" ($image.Width -eq 500 -and $image.Height -eq 300)
 if ($image) {

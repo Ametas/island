@@ -1,5 +1,6 @@
 //! Скриншот области с рисованием. Это отдельный короткий процесс: снимок экрана весит десятки
 //! мегабайт, и жить они должны, только пока человек выделяет и рисует. На диск ничего не пишем.
+//! Порядок как в ShareX: рисуем по всему экрану, выделяем область, отпустили мышь — она в буфере.
 
 use crate::anim::Spring;
 use std::{cell::RefCell, time::Instant};
@@ -14,7 +15,12 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::*,
         },
-        System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Threading::CreateMutexW},
+        System::{
+            DataExchange::*,
+            LibraryLoader::GetModuleHandleW,
+            Memory::*,
+            Threading::{CreateMutexW, INFINITE},
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -63,23 +69,13 @@ impl Area {
     }
 }
 
-const LEFT: u8 = 1;
-const UP: u8 = 2;
-const RIGHT: u8 = 4;
-const DOWN: u8 = 8;
-
-/// Какие края области под курсором: 0 — никакие.
-fn edges(a: &Area, x: i32, y: i32, reach: i32) -> u8 {
-    if !a.grow(reach).has(x, y) {
-        return 0;
-    }
-    let near = |v: i32, edge: i32, bit: u8| if (v - edge).abs() <= reach { bit } else { 0 };
-    near(x, a.l, LEFT) | near(y, a.t, UP) | near(x, a.r, RIGHT) | near(y, a.b, DOWN)
-}
-
-fn resize(a: &Area, edges: u8, x: i32, y: i32) -> Area {
-    let pick = |bit: u8, new: i32, old: i32| if edges & bit != 0 { new } else { old };
-    Area::new((pick(LEFT, x, a.l), pick(UP, y, a.t)), (pick(RIGHT, x, a.r), pick(DOWN, y, a.b)))
+/// Полосы вдоль краёв, сместившихся при переходе от `a` к `b`: перерисовать достаточно их,
+/// а не весь экран.
+fn changed_edges(a: &Area, b: &Area, by: i32) -> [Area; 4] {
+    let whole = a.union(b).grow(by);
+    let vertical = |x: i32, y: i32| Area { l: x.min(y) - by, r: x.max(y) + by, ..whole };
+    let horizontal = |x: i32, y: i32| Area { t: x.min(y) - by, b: x.max(y) + by, ..whole };
+    [vertical(a.l, b.l), vertical(a.r, b.r), horizontal(a.t, b.t), horizontal(a.b, b.b)]
 }
 
 // ---- Рисунок --------------------------------------------------------------------------------
@@ -174,15 +170,17 @@ fn arrow(a: (f32, f32), b: (f32, f32), width: f32) -> ((f32, f32), [(f32, f32); 
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Button {
+    /// Выделение области: отпустил — скопировалось.
+    Region,
     Tool(usize),
     Width,
     Color(usize),
     Undo,
     Cancel,
-    Done,
 }
 
 const BUTTONS: [Button; 15] = [
+    Button::Region,
     Button::Tool(0),
     Button::Tool(1),
     Button::Tool(2),
@@ -197,7 +195,6 @@ const BUTTONS: [Button; 15] = [
     Button::Color(5),
     Button::Undo,
     Button::Cancel,
-    Button::Done,
 ];
 const BAR_H: f32 = 44.0;
 const BAR_PAD: f32 = 8.0;
@@ -206,19 +203,11 @@ fn button_w(b: Button) -> f32 {
     if matches!(b, Button::Color(_)) { 26.0 } else { 36.0 }
 }
 
-/// Место панели: под областью, над ней, а если негде — внутри у нижнего края.
-fn bar_place(sel: &Area, screen: &Area, k: f32) -> Area {
+/// Панель висит вверху монитора по центру, там же, где был островок.
+fn bar_place(monitor: &Area, k: f32) -> Area {
     let w = ((BUTTONS.iter().map(|b| button_w(*b)).sum::<f32>() + BAR_PAD * 2.0) * k) as i32;
-    let (h, gap) = ((BAR_H * k) as i32, (10.0 * k) as i32);
-    let x = ((sel.l + sel.r - w) / 2).min(screen.r - w - gap).max(screen.l + gap);
-    let y = if sel.b + gap + h <= screen.b {
-        sel.b + gap
-    } else if sel.t - gap - h >= screen.t {
-        sel.t - gap - h
-    } else {
-        sel.b.min(screen.b) - h - gap
-    };
-    Area { l: x, t: y, r: x + w, b: y + h }
+    let (l, t) = ((monitor.l + monitor.r - w) / 2, monitor.t + (10.0 * k) as i32);
+    Area { l, t, r: l + w, b: t + (BAR_H * k) as i32 }
 }
 
 /// Кнопки с их левым краем и шириной.
@@ -291,7 +280,6 @@ const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 }
 const WHITE: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 1.0);
 const BLUE: D2D1_COLOR_F = rgba(0.16, 0.64, 0.93, 1.0);
-const GREEN: D2D1_COLOR_F = rgba(0.36, 0.86, 0.56, 1.0);
 
 fn v(p: (f32, f32)) -> Vector2 {
     Vector2 { X: p.0, Y: p.1 }
@@ -525,7 +513,6 @@ enum Ev {
     Move(i32, i32),
     Down(i32, i32),
     Up(i32, i32),
-    Double,
     Right,
     Wheel(i32),
     Key(VIRTUAL_KEY),
@@ -543,7 +530,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_MOUSEMOVE => push(Ev::Move(x, y)),
         WM_LBUTTONDOWN => push(Ev::Down(x, y)),
         WM_LBUTTONUP => push(Ev::Up(x, y)),
-        WM_LBUTTONDBLCLK => push(Ev::Double),
         WM_RBUTTONUP => push(Ev::Right),
         WM_MOUSEWHEEL => push(Ev::Wheel((wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => push(Ev::Key(VIRTUAL_KEY(wp.0 as u16))),
@@ -565,6 +551,10 @@ unsafe fn windows_below(origin: (i32, i32)) -> Vec<Area> {
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
         let through = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+        // Окно островка намного больше самой пилюли и почти всё прозрачное.
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(w, &mut class) as usize;
+        let through = through || String::from_utf16_lossy(&class[..n]).starts_with("Ostrov");
         if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && cloaked == 0 && !through {
             let mut r = RECT::default();
             // Рамка без невидимых полей, которые Windows добавляет для захвата мышью.
@@ -586,7 +576,6 @@ enum Drag {
     None,
     /// Выделяем область от этой точки.
     Select(i32, i32),
-    Resize(u8),
     Draw,
 }
 
@@ -599,109 +588,138 @@ struct Shot {
     all: Area,
     origin: (i32, i32),
     windows: Vec<Area>,
-    /// Область под курсором до выделения.
-    hover: Area,
-    sel: Option<Area>,
+    /// Незатемнённое окошко: края едут к цели пружинами.
+    hole: [Spring; 4],
+    /// Каким мы его уже нарисовали.
+    drawn: Area,
+    animations: bool,
+    cursor: (i32, i32),
     drag: Drag,
     shapes: Vec<Shape>,
     undone: Vec<Shape>,
-    tool: usize,
+    /// `None` — выделяем область.
+    tool: Option<usize>,
+    last_tool: usize,
     color: usize,
     width: usize,
     hot: Option<Button>,
-    /// Масштаб и границы монитора, на котором выделена область.
+    /// Масштаб и границы монитора под курсором.
     k: f32,
     monitor: Area,
-    dirty: Area,
+    dirty: Vec<Area>,
 }
 
 impl Shot {
-    fn bar(&self) -> Option<Area> {
-        let busy = matches!(self.drag, Drag::Select(..) | Drag::Resize(_));
-        (!busy).then(|| self.sel.map(|s| bar_place(&s, &self.monitor, self.k))).flatten()
+    fn bar(&self) -> Area {
+        bar_place(&self.monitor, self.k)
     }
 
     fn mark(&mut self, a: Area) {
-        self.dirty = self.dirty.union(&a);
+        self.dirty.push(a);
     }
 
-    /// Всё, что нарисовано вокруг выделения: рамка, размер, панель.
-    fn mark_selection(&mut self) {
-        let edge = (40.0 * self.k) as i32;
-        if let Some(s) = self.sel {
-            self.mark(s.grow(edge));
-        }
-        if let Some(b) = self.bar() {
-            self.mark(b.grow(4));
-        }
-        let hover = self.hover.grow(edge);
-        self.mark(hover);
+    fn mark_bar(&mut self) {
+        self.mark(self.bar().grow(4));
     }
 
-    unsafe fn find_monitor(&mut self, x: i32, y: i32) {
-        let point = POINT { x: x + self.origin.0, y: y + self.origin.1 };
+    /// Плашка с размером области: над ней, а если сверху нет места — внутри.
+    fn label(&self, hole: &Area) -> Option<(Area, String)> {
+        if self.tool.is_some() && !matches!(self.drag, Drag::Select(..)) {
+            return None;
+        }
+        let k = self.k;
+        let size = format!("{} × {}", hole.w(), hole.h());
+        let w = ((24.0 + size.chars().count() as f32 * 7.0) * k) as i32;
+        let gap = (32.0 * k) as i32;
+        let t = if hole.t - gap > self.all.t { hole.t - gap } else { hole.t + (8.0 * k) as i32 };
+        Some((Area { l: hole.l, t, r: hole.l + w, b: t + (24.0 * k) as i32 }, size))
+    }
+
+    fn hole(&self) -> Area {
+        let [l, t, r, b] = self.hole.map(|s| s.x.round() as i32);
+        Area::new((l, t), (r, b)).cut(&self.all)
+    }
+
+    /// Что захватит щелчок или Enter.
+    fn target(&self) -> Area {
+        let [l, t, r, b] = self.hole.map(|s| s.target as i32);
+        Area { l, t, r, b }
+    }
+
+    fn aim(&mut self, a: Area, jump: bool) {
+        for (s, v) in self.hole.iter_mut().zip([a.l, a.t, a.r, a.b]) {
+            s.target = v as f32;
+            if jump || !self.animations {
+                s.snap();
+            }
+        }
+        self.redraw_hole();
+    }
+
+    /// Помечает то, что изменилось с прошлого положения окошка.
+    fn redraw_hole(&mut self) {
+        let new = self.hole();
+        if new == self.drawn {
+            return;
+        }
+        let by = (3.0 * self.k).ceil() as i32;
+        for a in changed_edges(&self.drawn, &new, by) {
+            self.mark(a);
+        }
+        for a in [self.drawn, new] {
+            if let Some((label, _)) = self.label(&a) {
+                self.mark(label.grow(2));
+            }
+        }
+        self.drawn = new;
+    }
+
+    /// Один шаг анимации. `false` — окошко на месте.
+    fn animate(&mut self, dt: f32) -> bool {
+        self.hole.iter_mut().for_each(|s| s.step(dt));
+        self.redraw_hole();
+        self.hole.iter().any(|s| !s.settled())
+    }
+
+    unsafe fn find_monitor(&mut self) {
+        let point = POINT { x: self.cursor.0 + self.origin.0, y: self.cursor.1 + self.origin.1 };
         let m = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(m, &mut info);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        self.k = dx as f32 / 96.0;
         let (r, o) = (info.rcMonitor, self.origin);
-        self.monitor = Area { l: r.left - o.0, t: r.top - o.1, r: r.right - o.0, b: r.bottom - o.1 };
-    }
-
-    unsafe fn hover_at(&mut self, x: i32, y: i32) {
-        self.find_monitor(x, y);
-        let found = self.windows.iter().find(|w| w.has(x, y)).copied().unwrap_or(self.monitor);
-        let found = found.cut(&self.all);
-        if found != self.hover {
-            self.mark_selection();
-            self.hover = found;
-            self.mark_selection();
+        let monitor = Area { l: r.left - o.0, t: r.top - o.1, r: r.right - o.0, b: r.bottom - o.1 };
+        if monitor != self.monitor {
+            // Панель переезжает вслед за курсором.
+            self.mark_bar();
+            let (mut dx, mut dy) = (96, 96);
+            let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            self.k = dx as f32 / 96.0;
+            self.monitor = monitor;
+            self.mark_bar();
         }
     }
 
-    unsafe fn set_cursor(&self, x: i32, y: i32) {
-        let id = match (self.sel, self.drag) {
-            (Some(_), _) if self.hot.is_some() => IDC_HAND,
-            (Some(s), Drag::None) => match edges(&s, x, y, self.reach()) {
-                0 => IDC_CROSS,
-                e if e == LEFT || e == RIGHT => IDC_SIZEWE,
-                e if e == UP || e == DOWN => IDC_SIZENS,
-                e if e == LEFT | UP || e == RIGHT | DOWN => IDC_SIZENWSE,
-                _ => IDC_SIZENESW,
-            },
-            _ => IDC_CROSS,
-        };
+    /// Окошко наводится на окно под курсором, а при рисовании открыт весь монитор.
+    fn aim_at_cursor(&mut self) {
+        let (x, y) = self.cursor;
+        let window = self.windows.iter().find(|w| self.tool.is_none() && w.has(x, y));
+        let area = window.copied().unwrap_or(self.monitor).cut(&self.all);
+        self.aim(area, false);
+    }
+
+    unsafe fn set_cursor(&self) {
+        let id = if self.hot.is_some() { IDC_HAND } else { IDC_CROSS };
         if let Ok(c) = LoadCursorW(None, id) {
             SetCursor(Some(c));
         }
     }
 
-    fn reach(&self) -> i32 {
-        (6.0 * self.k) as i32
-    }
-
     unsafe fn moved(&mut self, x: i32, y: i32) {
-        let (cx, cy) = (x.clamp(0, self.all.r), y.clamp(0, self.all.b));
+        self.cursor = (x, y);
         match self.drag {
             Drag::Select(sx, sy) => {
-                self.mark_selection();
-                self.sel = Some(Area::new((sx, sy), (cx, cy)));
-                self.mark_selection();
-            }
-            Drag::Resize(e) => {
-                self.mark_selection();
-                if let Some(s) = self.sel {
-                    let new = resize(&s, e, cx, cy);
-                    // Край перетащили через противоположный: дальше тянем уже его.
-                    let flip = |bit: u8, other: u8, crossed: bool| if crossed && e & bit != 0 { bit | other } else { 0 };
-                    let crossed = flip(LEFT, RIGHT, cx > s.r) | flip(RIGHT, LEFT, cx < s.l)
-                        | flip(UP, DOWN, cy > s.b) | flip(DOWN, UP, cy < s.t);
-                    self.drag = Drag::Resize(e ^ crossed);
-                    self.sel = Some(new);
-                }
-                self.mark_selection();
+                let end = (x.clamp(0, self.all.r), y.clamp(0, self.all.b));
+                self.aim(Area::new((sx, sy), end), true);
             }
             Drag::Draw => {
                 let straight = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -712,99 +730,114 @@ impl Shot {
                     self.mark(before.union(&after));
                 }
             }
-            Drag::None if self.sel.is_none() => self.hover_at(x, y),
             Drag::None => {
-                let hot = self.bar().and_then(|b| button_at(&b, self.k, x, y));
+                self.find_monitor();
+                let hot = button_at(&self.bar(), self.k, x, y);
                 if hot != self.hot {
                     self.hot = hot;
-                    if let Some(b) = self.bar() {
-                        self.mark(b.grow(4));
-                    }
+                    self.mark_bar();
+                }
+                // Над панелью окошко не дёргаем.
+                if !self.bar().has(x, y) {
+                    self.aim_at_cursor();
                 }
             }
         }
-        self.set_cursor(x, y);
+        self.set_cursor();
     }
 
     unsafe fn down(&mut self, x: i32, y: i32) -> Option<bool> {
-        SetCapture(self.hwnd);
-        let Some(sel) = self.sel else {
-            self.drag = Drag::Select(x, y);
-            return None;
-        };
-        if let Some(bar) = self.bar().filter(|b| b.has(x, y)) {
-            return self.press(button_at(&bar, self.k, x, y)?);
+        self.moved(x, y);
+        if self.bar().has(x, y) {
+            return self.press(self.hot?);
         }
-        let e = edges(&sel, x, y, self.reach());
-        if e != 0 {
-            self.mark_selection();
-            self.drag = Drag::Resize(e);
-        } else if sel.has(x, y) {
-            self.undone.clear();
-            let width = WIDTHS[self.width] * self.k;
-            let points = vec![(x as f32, y as f32)];
-            self.shapes.push(Shape { tool: TOOLS[self.tool], points, color: self.color, width });
-            self.drag = Drag::Draw;
-        } else if self.shapes.is_empty() {
-            // Ещё ничего не нарисовано: можно просто выделить заново.
-            self.mark_selection();
-            self.sel = None;
-            self.drag = Drag::Select(x, y);
+        SetCapture(self.hwnd);
+        let region = GetKeyState(VK_CONTROL.0 as i32) < 0;
+        match self.tool.filter(|_| !region) {
+            Some(tool) => {
+                self.undone.clear();
+                let width = WIDTHS[self.width] * self.k;
+                let points = vec![(x as f32, y as f32)];
+                self.shapes.push(Shape { tool: TOOLS[tool], points, color: self.color, width });
+                self.drag = Drag::Draw;
+            }
+            None => {
+                self.drag = Drag::Select(x, y);
+                // На время выделения панель прячется, чтобы не мешать.
+                self.mark_bar();
+            }
         }
         None
     }
 
-    unsafe fn up(&mut self, x: i32, y: i32) {
+    /// `Some(true)` — область выбрана, пора копировать.
+    unsafe fn up(&mut self, x: i32, y: i32) -> Option<bool> {
         // Последнее движение могло прийти вместе с отпусканием кнопки.
-        self.moved(x, y);
+        if self.drag != Drag::None {
+            self.moved(x, y);
+        }
         let _ = ReleaseCapture();
-        let drag = std::mem::replace(&mut self.drag, Drag::None);
-        match drag {
+        match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Select(sx, sy) => {
-                self.mark_selection();
                 // Щелчок без протяжки берёт окно под курсором целиком.
                 if (x - sx).abs() < 5 && (y - sy).abs() < 5 {
-                    self.sel = None;
-                    self.hover_at(x, y);
-                    self.sel = Some(self.hover).filter(|a| !a.is_empty());
+                    self.aim_at_cursor();
                 }
-                self.sel = self.sel.filter(|a| a.w() > 2 && a.h() > 2);
-                if let Some(s) = self.sel {
-                    self.find_monitor((s.l + s.r) / 2, (s.t + s.b) / 2);
+                let good = self.target().w() > 2 && self.target().h() > 2;
+                if !good {
+                    self.mark_bar();
+                    self.aim_at_cursor();
                 }
-                self.mark_selection();
+                good.then_some(true)
             }
-            Drag::Resize(_) => self.mark_selection(),
             Drag::Draw => {
                 if let Some(s) = self.shapes.pop_if(|s| s.is_tiny()) {
                     self.mark(s.touched());
                 }
+                self.mark_bar();
+                None
             }
-            Drag::None => {}
+            Drag::None => None,
         }
-        self.moved(x, y);
     }
 
     fn undo(&mut self) {
         if let Some(s) = self.shapes.pop() {
             self.mark(s.touched());
             self.undone.push(s);
-            self.mark_selection();
+            self.mark_bar();
         }
     }
 
-    /// `Some(true)` — готово, `Some(false)` — отмена.
+    fn set_tool(&mut self, tool: Option<usize>) {
+        // Плашка размера есть только при выделении: стираем или рисуем её заново.
+        let before = self.label(&self.drawn);
+        self.tool = tool;
+        self.last_tool = tool.unwrap_or(self.last_tool);
+        for (label, _) in before.into_iter().chain(self.label(&self.drawn)) {
+            self.mark(label.grow(2));
+        }
+        self.mark_bar();
+        self.aim_at_cursor();
+    }
+
+    fn set_width(&mut self, width: usize) {
+        self.width = width;
+        self.mark_bar();
+    }
+
+    /// `Some(false)` — отмена.
     fn press(&mut self, b: Button) -> Option<bool> {
         match b {
-            Button::Tool(i) => self.tool = i,
-            Button::Color(i) => self.color = i,
-            Button::Width => self.width = (self.width + 1) % WIDTHS.len(),
+            Button::Region => self.set_tool(None),
+            Button::Tool(i) => self.set_tool(Some(i)),
+            Button::Color(i) => {
+                self.color = i;
+                self.mark_bar();
+            }
+            Button::Width => self.set_width((self.width + 1) % WIDTHS.len()),
             Button::Undo => self.undo(),
             Button::Cancel => return Some(false),
-            Button::Done => return Some(true),
-        }
-        if let Some(bar) = self.bar() {
-            self.mark(bar.grow(4));
         }
         None
     }
@@ -813,13 +846,14 @@ impl Shot {
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         match key {
             VK_ESCAPE => return Some(false),
-            VK_RETURN | VK_SPACE => return self.finish(),
-            VK_C if ctrl => return self.finish(),
             _ if self.drag != Drag::None => {}
+            VK_RETURN | VK_SPACE => return Some(true),
+            VK_C if ctrl => return Some(true),
             VK_A if ctrl => {
-                self.mark(self.all);
-                self.sel = Some(self.all);
+                self.aim(self.all, true);
+                return Some(true);
             }
+            VK_TAB => self.set_tool(if self.tool.is_some() { None } else { Some(self.last_tool) }),
             VK_Z if ctrl => self.undo(),
             VK_Y if ctrl => {
                 if let Some(s) = self.undone.pop() {
@@ -827,38 +861,33 @@ impl Shot {
                     self.shapes.push(s);
                 }
             }
-            _ if (VK_1.0..=VK_5.0).contains(&key.0) => return self.press(Button::Tool((key.0 - VK_1.0) as usize)),
+            _ if (VK_1.0..=VK_5.0).contains(&key.0) => self.set_tool(Some((key.0 - VK_1.0) as usize)),
             _ => {}
         }
         None
     }
 
-    /// Enter без выделения берёт то, что подсвечено.
-    fn finish(&mut self) -> Option<bool> {
-        if self.sel.is_none() {
-            self.sel = Some(self.hover).filter(|a| !a.is_empty());
-        }
-        self.sel.map(|_| true)
-    }
-
     unsafe fn copy(&self) -> Result<()> {
-        let Some(sel) = self.sel else { return Err(E_FAIL.into()) };
-        let image = compose(&self.gfx, &self.screen, &sel.cut(&self.all), &self.shapes)?;
+        let image = compose(&self.gfx, &self.screen, &self.target().cut(&self.all), &self.shapes)?;
         to_clipboard(self.hwnd, &dib(&image))
     }
 
-    /// Перерисовывает испорченную часть кадра и показывает её.
+    /// Перерисовывает испорченные части кадра и показывает их.
     unsafe fn paint(&mut self) -> Result<()> {
-        let d = self.dirty.cut(&self.all);
-        self.dirty = Area::default();
+        for d in std::mem::take(&mut self.dirty) {
+            self.paint_area(d.cut(&self.all))?;
+        }
+        Ok(())
+    }
+
+    unsafe fn paint_area(&self, d: Area) -> Result<()> {
         if d.is_empty() {
             return Ok(());
         }
         let f = &self.frame;
-        let picked = self.sel.unwrap_or(self.hover).cut(&self.all);
         BitBlt(f.dc, d.l, d.t, d.w(), d.h(), Some(self.screen.dc), d.l, d.t, SRCCOPY)?;
-        // Затемняем всё вокруг выделения четырьмя полосами.
-        let p = picked.cut(&d);
+        // Затемняем всё вокруг окошка четырьмя полосами.
+        let p = self.drawn.cut(&d);
         let p = if p.is_empty() { Area { l: d.l, t: d.t, r: d.l, b: d.t } } else { p };
         for a in [
             Area { b: p.t, ..d },
@@ -871,7 +900,7 @@ impl Shot {
                 let _ = AlphaBlend(f.dc, a.l, a.t, a.w(), a.h(), self.black(), 0, 0, 1, 1, blend);
             }
         }
-        self.gfx.on(f.dc, &d, |band| self.overlay(band, &picked))?;
+        self.gfx.on(f.dc, &d, |band| self.overlay(band))?;
         self.show(&d);
         Ok(())
     }
@@ -890,43 +919,30 @@ impl Shot {
         ReleaseDC(Some(self.hwnd), dc);
     }
 
-    unsafe fn overlay(&self, band: &Area, picked: &Area) -> Result<()> {
-        let (g, k) = (&self.gfx, self.k);
+    unsafe fn overlay(&self, band: &Area) -> Result<()> {
+        let (g, k, hole) = (&self.gfx, self.k, self.drawn);
         let base = (-band.l as f32, -band.t as f32);
-        let edge = |a: &Area, by: f32| D2D_RECT_F {
-            left: a.l as f32 - by,
-            top: a.t as f32 - by,
-            right: a.r as f32 + by,
-            bottom: a.b as f32 + by,
-        };
-        g.rt.PushAxisAlignedClip(&edge(picked, 0.0), D2D1_ANTIALIAS_MODE_ALIASED);
-        let drawn = self.shapes.iter().try_for_each(|s| g.shape(s));
-        g.rt.PopAxisAlignedClip();
-        drawn?;
+        let near = |a: Area| !a.cut(band).is_empty();
+        self.shapes.iter().filter(|s| near(s.touched())).try_for_each(|s| g.shape(s))?;
 
         g.brush.SetColor(&BLUE);
-        g.rt.DrawRectangle(&edge(picked, 0.75 * k), &g.brush, 1.5 * k, None);
-        if self.sel.is_some() && self.drag != Drag::Draw {
-            let (mx, my) = ((picked.l + picked.r) / 2, (picked.t + picked.b) / 2);
-            for (x, y) in [
-                (picked.l, picked.t), (mx, picked.t), (picked.r, picked.t), (picked.l, my),
-                (picked.r, my), (picked.l, picked.b), (mx, picked.b), (picked.r, picked.b),
-            ] {
-                g.dot(x as f32, y as f32, 4.5 * k, WHITE);
-                g.dot(x as f32, y as f32, 3.3 * k, BLUE);
-            }
+        let inset = 0.75 * k;
+        let edge = D2D_RECT_F {
+            left: hole.l as f32 + inset,
+            top: hole.t as f32 + inset,
+            right: hole.r as f32 - inset,
+            bottom: hole.b as f32 - inset,
+        };
+        g.rt.DrawRectangle(&edge, &g.brush, 1.5 * k, None);
+
+        if let Some((area, size)) = self.label(&hole).filter(|(a, _)| near(*a)) {
+            let w = area.w() as f32 / k;
+            g.move_to(base.0 + area.l as f32, base.1 + area.t as f32, k);
+            g.rounded(box_at(0.0, 0.0, w, 24.0), 12.0, rgba(0.02, 0.02, 0.025, 0.92));
+            g.text(&size, &g.label, box_at(0.0, 0.0, w, 24.0), WHITE);
         }
-
-        // Размер области: над ней, а если она упёрлась в верх — внутри.
-        let size = format!("{} × {}", picked.w(), picked.h());
-        let w = 24.0 + size.chars().count() as f32 * 7.0;
-        let y = if picked.t as f32 > 34.0 * k { picked.t as f32 - 32.0 * k } else { picked.t as f32 + 8.0 * k };
-        g.move_to(base.0 + picked.l as f32, base.1 + y, k);
-        g.rounded(box_at(0.0, 0.0, w, 24.0), 12.0, rgba(0.02, 0.02, 0.025, 0.92));
-        g.text(&size, &g.label, box_at(0.0, 0.0, w, 24.0), WHITE);
-
-        if let Some(bar) = self.bar() {
-            self.toolbar(&bar, base);
+        if !matches!(self.drag, Drag::Select(..)) && near(self.bar()) {
+            self.toolbar(&self.bar(), base);
         }
         g.move_to(base.0, base.1, 1.0);
         Ok(())
@@ -942,7 +958,7 @@ impl Shot {
         g.rt.DrawRoundedRectangle(&edge, &g.brush, 1.0, None);
         for (b, x, bw) in buttons(&Area { l: 0, ..*bar }, 1.0) {
             let (cx, cy) = (x + bw / 2.0, BAR_H / 2.0);
-            let chosen = b == Button::Tool(self.tool);
+            let chosen = b == self.tool.map_or(Button::Region, Button::Tool);
             let hot = self.hot == Some(b);
             if chosen || (hot && !matches!(b, Button::Color(_))) {
                 let c = if chosen { BLUE } else { rgba(1.0, 1.0, 1.0, 0.14) };
@@ -951,6 +967,14 @@ impl Shot {
             g.brush.SetColor(&WHITE);
             let symbol = box_at(cx - 15.0, cy - 14.0, 30.0, 30.0);
             match b {
+                Button::Region => {
+                    // Четыре уголка рамки.
+                    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                        let (x, y) = (cx + 7.5 * sx, cy + 6.0 * sy);
+                        g.line((x, y), (x - 4.0 * sx, y), 2.0);
+                        g.line((x, y), (x, y - 3.5 * sy), 2.0);
+                    }
+                }
                 Button::Tool(i) => match TOOLS[i] {
                     Tool::Pen => {
                         let wave: Vec<_> = (0..=8).map(|i| (cx - 8.0 + 2.0 * i as f32, cy - 5.0 * (i as f32 * 0.8).sin())).collect();
@@ -982,7 +1006,6 @@ impl Shot {
                     g.text("\u{E7A7}", &g.symbol, symbol, c);
                 }
                 Button::Cancel => g.text("\u{E711}", &g.symbol, symbol, WHITE),
-                Button::Done => g.text("\u{E8FB}", &g.symbol, symbol, GREEN),
             }
         }
     }
@@ -1107,7 +1130,6 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
 
     let instance = GetModuleHandleW(None)?;
     let class = WNDCLASSW {
-        style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
         lpszClassName: w!("OstrovShot"),
@@ -1129,22 +1151,28 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
         all,
         origin,
         windows,
-        hover: Area::default(),
-        sel: None,
+        hole: [Spring::new(0.0, 0.26, 0.86, 0.3); 4],
+        drawn: Area::default(),
+        animations: animations_enabled(),
+        cursor: (0, 0),
         drag: Drag::None,
         shapes: Vec::new(),
         undone: Vec::new(),
-        tool: 0,
+        tool: None,
+        last_tool: 0,
         color: 0,
         width: 1,
         hot: None,
         k: 1.0,
-        monitor: all,
-        dirty: all,
+        monitor: Area::default(),
+        dirty: Vec::new(),
     };
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
-    shot.hover_at(p.x - origin.0, p.y - origin.1);
+    shot.cursor = (p.x - origin.0, p.y - origin.1);
+    shot.find_monitor();
+    // Окошко раскрывается из точки под курсором.
+    shot.aim(Area::new(shot.cursor, shot.cursor), true);
     let full = Area { l: origin.0, t: origin.1, r: origin.0 + w, b: origin.1 + h };
     let mut flow = pill.filter(|_| animations_enabled()).and_then(|p| Flow::new(p, full).ok());
     // Пока затемнение растёт, под ним неподвижный снимок: окна и видео уже замерли.
@@ -1158,12 +1186,14 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
         // Кто торопится, может выделять сразу.
         flow.run(1.0, || EVENTS.with_borrow(|q| q.iter().any(|e| matches!(e, Ev::Down(..) | Ev::Key(_)))));
     }
+    shot.dirty = vec![all];
     shot.paint()?;
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
     if let Some(flow) = &flow {
         flow.hide();
     }
-    shot.set_cursor(0, 0);
+    shot.aim_at_cursor();
+    shot.set_cursor();
     let result = work(&mut shot);
     if let Some(flow) = &mut flow {
         // Обратный путь: снимок убираем, затемнение стекает в островок.
@@ -1176,13 +1206,18 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     result
 }
 
-/// Выделение и рисование до копирования или отмены.
+/// Рисование и выделение до копирования или отмены.
 unsafe fn work(shot: &mut Shot) -> Result<()> {
     let all = shot.all;
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-        DispatchMessageW(&msg);
+    let mut last = Instant::now();
+    let mut moving = true;
+    loop {
+        if !moving {
+            MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            last = Instant::now();
+        }
         // Разбираем всё, что накопилось, и рисуем один раз.
+        let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
                 return Ok(());
@@ -1196,27 +1231,16 @@ unsafe fn work(shot: &mut Shot) -> Result<()> {
                     None
                 }
                 Ev::Down(x, y) => shot.down(x, y),
-                Ev::Up(x, y) => {
-                    shot.up(x, y);
+                Ev::Up(x, y) => shot.up(x, y),
+                // Шаг назад: убираем последний штрих, а когда их нет — выходим.
+                Ev::Right if shot.shapes.is_empty() => Some(false),
+                Ev::Right => {
+                    shot.undo();
                     None
                 }
-                Ev::Double => shot.finish(),
-                Ev::Right => {
-                    // Шаг назад: снимаем выделение вместе с рисунком, а без него выходим.
-                    if shot.sel.is_none() {
-                        Some(false)
-                    } else {
-                        shot.mark(all);
-                        shot.sel = None;
-                        shot.shapes.clear();
-                        shot.hot = None;
-                        None
-                    }
-                }
                 Ev::Wheel(d) => {
-                    let last = WIDTHS.len() - 1;
-                    shot.width = if d > 0 { (shot.width + 1).min(last) } else { shot.width.saturating_sub(1) };
-                    shot.mark_selection();
+                    let wider = (shot.width + 1).min(WIDTHS.len() - 1);
+                    shot.set_width(if d > 0 { wider } else { shot.width.saturating_sub(1) });
                     None
                 }
                 Ev::Key(key) => shot.key(key),
@@ -1229,13 +1253,17 @@ unsafe fn work(shot: &mut Shot) -> Result<()> {
                 Some(false) => return Ok(()),
                 // Буфер занят намертво: остаёмся, чтобы рисунок не пропал.
                 Some(true) if shot.copy().is_ok() => return Ok(()),
-                Some(true) => shot.mark(all),
+                Some(true) => shot.mark_bar(),
                 None => {}
             }
         }
+        moving = shot.animate(last.elapsed().as_secs_f32().clamp(0.002, 0.04));
+        last = Instant::now();
         shot.paint()?;
+        if moving {
+            let _ = DwmFlush();
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1244,30 +1272,38 @@ mod tests {
 
     const A: Area = Area { l: 100, t: 100, r: 300, b: 200 };
 
+    /// Полосы покрывают всё, что отличается между старым и новым окошком.
     #[test]
-    fn edges_and_resizing() {
-        assert_eq!(edges(&A, 200, 150, 6), 0);
-        assert_eq!(edges(&A, 97, 103, 6), LEFT | UP);
-        assert_eq!(edges(&A, 300, 150, 6), RIGHT);
-        assert_eq!(edges(&A, 300, 400, 6), 0);
-        assert_eq!(resize(&A, RIGHT | DOWN, 250, 180), Area { r: 250, b: 180, ..A });
-        // Край перетащили за противоположный: область вывернулась, а не стала отрицательной.
-        assert_eq!(resize(&A, LEFT, 400, 0), Area { l: 300, r: 400, ..A });
+    fn changed_strips_cover_difference() {
+        let covers = |a: Area, b: Area| {
+            let strips = changed_edges(&a, &b, 2);
+            for x in (0..400).step_by(7) {
+                for y in (0..300).step_by(7) {
+                    if a.has(x, y) != b.has(x, y) {
+                        assert!(strips.iter().any(|s| s.has(x, y)), "{a:?} → {b:?}: пропущена точка {x},{y}");
+                    }
+                }
+            }
+        };
+        covers(A, Area { l: 120, t: 90, r: 310, b: 180 });
+        covers(A, Area { l: 320, t: 10, r: 390, b: 60 });
+        covers(Area { l: 50, t: 50, r: 50, b: 50 }, A);
+        // Сдвиг на точку перерисовывает узкие полосы, а не всю область.
+        let small = changed_edges(&A, &Area { r: 301, ..A }, 2);
+        assert!(small.iter().all(|s| s.w() <= 5 || s.h() <= 5), "{small:?}");
     }
 
     #[test]
-    fn toolbar_stays_on_screen() {
-        let screen = Area { l: 0, t: 0, r: 1920, b: 1080 };
-        for sel in [A, Area { b: 1070, ..A }, screen, Area { l: 1900, t: 500, r: 1919, b: 520 }] {
-            let bar = bar_place(&sel, &screen, 1.0);
-            assert!(bar.l >= 0 && bar.r <= 1920 && bar.t >= 0 && bar.b <= 1080, "{sel:?} → {bar:?}");
+    fn toolbar_hits() {
+        for (monitor, k) in [(Area { l: 0, t: 0, r: 1920, b: 1080 }, 1.0), (Area { l: 1920, t: -200, r: 4480, b: 1240 }, 1.5)] {
+            let bar = bar_place(&monitor, k);
+            assert!(bar.l >= monitor.l && bar.r <= monitor.r && bar.t > monitor.t);
+            let hits: Vec<Button> = buttons(&bar, k)
+                .map(|(_, x, w)| button_at(&bar, k, (x + w / 2.0) as i32, bar.t + 20).unwrap())
+                .collect();
+            assert_eq!(hits, BUTTONS);
+            assert_eq!(button_at(&bar, k, bar.l + 100, bar.b + 5), None);
         }
-        let bar = bar_place(&A, &screen, 1.5);
-        let hits: Vec<Button> = buttons(&bar, 1.5)
-            .map(|(_, x, w)| button_at(&bar, 1.5, (x + w / 2.0) as i32, bar.t + 20).unwrap())
-            .collect();
-        assert_eq!(hits, BUTTONS);
-        assert_eq!(button_at(&bar, 1.5, bar.l + 100, bar.b + 5), None);
     }
 
     #[test]
