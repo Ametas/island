@@ -203,6 +203,25 @@ Check 'щелчок по полоске не отбирает фокус у пр
 MoveTo 5 400; Start-Sleep 5; Shot 'live-strip-back'
 $full | Stop-Process -Force; Start-Sleep 3
 
+# ---- Кадры перетекания над окном во весь экран ----
+function Film($name, $count, $press) {
+  # Кадры копим в памяти: запись на диск медленнее самой анимации.
+  $size = New-Object System.Drawing.Size ([Win.Api]::GetSystemMetrics(0)), ([Win.Api]::GetSystemMetrics(1))
+  $frames = 1..$count | ForEach-Object { New-Object System.Drawing.Bitmap $size.Width, $size.Height }
+  $pens = $frames | ForEach-Object { [System.Drawing.Graphics]::FromImage($_) }
+  & $press
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $times = foreach ($g in $pens) { $g.CopyFromScreen(0, 0, 0, 0, $size); $clock.ElapsedMilliseconds }
+  "Съёмка ${name}: $($times -join ' ') мс"
+  foreach ($i in 0..($count - 1)) { (New-Object System.Drawing.Bitmap $frames[$i], 320, 240).Save("$PWD\film-$name-$('{0:d2}' -f $i).png") }
+}
+$pad = Start-Process notepad -PassThru -WindowStyle Maximized; Start-Sleep 4
+MoveTo 400 400; Start-Sleep 1
+Film 'open' 40 { Keys 44 }
+Start-Sleep 1
+Film 'close' 30 { Keys $ESC }
+$pad | Stop-Process -Force; Start-Sleep 2
+
 # ---- Поиск ----
 Set-Clipboard 'пусто'
 $note = Start-Process notepad -PassThru; Start-Sleep 4

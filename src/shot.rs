@@ -1073,6 +1073,13 @@ extern "system" fn flow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// Окошко отстаёт от края тени: сначала она разливается, потом из-под неё проступает окно.
+/// Если бы они росли вровень, над окном во весь экран от волны остался бы тонкий ободок.
+fn hole_progress(t: f32) -> f32 {
+    let s = ((t - 0.3) / 0.7).clamp(0.0, 1.0);
+    s * s
+}
+
 /// Непрозрачность затемнения.
 const SHADE: u8 = 120;
 
@@ -1090,7 +1097,7 @@ impl Flow {
         RegisterClassW(&class);
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(ex, class.lpszClassName, None, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
-        Ok(Self { hwnd, pill, full, hole, t: Spring::new(0.0, 0.36, 0.95, 0.004) })
+        Ok(Self { hwnd, pill, full, hole, t: Spring::new(0.0, 0.46, 0.95, 0.004) })
     }
 
     unsafe fn place(&self) {
@@ -1104,14 +1111,16 @@ impl Flow {
         let (cx, cy) = ((p.l + p.r) / 2, (p.t + p.b) / 2);
         // Обратно стекает сплошная тень: окошка уже нет, снимок сделан.
         let o = self.hole.unwrap_or(Area { l: cx, t: cy, r: cx, b: cy });
+        let lag = hole_progress(t);
+        let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * lag).round() as i32;
         let hole = Area { l: mix(cx, o.l), t: mix(cy, o.t), r: mix(cx, o.r), b: mix(cy, o.b) };
         let hole = CreateRectRgn(hole.l - a.l, hole.t - a.t, hole.r - a.l, hole.b - a.t);
         CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
         let _ = DeleteObject(hole.into());
         SetWindowRgn(self.hwnd, Some(region), true);
         // Чернота тает раньше, чем окно доросло: экран видно почти сразу.
-        let fade = (t * 1.5).min(1.0);
-        let end = if self.hole.is_some() { SHADE as f32 } else { 0.0 };
+        // А на обратном пути сгущается постепенно, пока стекает.
+        let (fade, end) = if self.hole.is_some() { ((t * 1.5).min(1.0), SHADE as f32) } else { (t, 0.0) };
         let alpha = 255.0 + (end - 255.0) * fade;
         let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA);
         let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), a.l, a.t, a.w(), a.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1424,6 +1433,15 @@ mod tests {
         let window = Area { l: 100, t: 100, r: 500, b: 400 };
         let dark: i32 = around(&all.cut(&main), &window).iter().filter(|a| !a.is_empty()).map(|a| a.w() * a.h()).sum();
         assert_eq!(dark, 1920 * 1080 - 400 * 300);
+    }
+
+    /// Волна заметна, даже если под курсором окно на весь экран.
+    #[test]
+    fn wave_is_visible_over_maximized_window() {
+        assert_eq!((hole_progress(0.0), hole_progress(1.0)), (0.0, 1.0));
+        let widest = (0..=100).map(|i| i as f32 / 100.0).map(|t| t - hole_progress(t)).fold(0.0, f32::max);
+        assert!(widest > 0.25, "тень должна занимать заметную часть экрана, а не {widest}");
+        assert!((0..100).all(|i| hole_progress(i as f32 / 100.0) <= i as f32 / 100.0 + 0.02), "окошко не обгоняет тень");
     }
 
     #[test]
