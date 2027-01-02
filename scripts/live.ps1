@@ -47,6 +47,14 @@ function Report($name) {
   Check "$name, процесс жив" (-not $p.HasExited)
   "{0}: private {1:N1} МБ, working set {2:N1} МБ, CPU {3:N2} с за 8 с" -f $name, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalSeconds - $before)
 }
+# На Windows Server анимации выключены, а островок слушается этой настройки.
+Add-Type -Namespace Win -Name Look -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SystemParametersInfoW(int action, int p, System.IntPtr v, int flags);
+[DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] public static extern bool ReadInfo(int action, int p, ref int v, int flags);
+'@
+$look = 0; [Win.Look]::ReadInfo(0x1042, 0, [ref]$look, 0) | Out-Null; "Анимации были: $look"
+[Win.Look]::SystemParametersInfoW(0x1043, 0, [IntPtr]1, 3) | Out-Null
+[Win.Look]::ReadInfo(0x1042, 0, [ref]$look, 0) | Out-Null; "Анимации стали: $look"
 $ALT = 18; $SPACE = 32; $CTRL = 17; $SHIFT = 16; $WIN = 91; $ENTER = 13; $ESC = 27
 
 # ---- Островок ----
@@ -204,20 +212,22 @@ MoveTo 5 400; Start-Sleep 5; Shot 'live-strip-back'
 $full | Stop-Process -Force; Start-Sleep 3
 
 # ---- Кадры перетекания над окном во весь экран ----
-function Film($name, $count, $press) {
+function Film($name, $count, $press, $during = {}) {
   # Кадры копим в памяти: запись на диск медленнее самой анимации.
   $size = New-Object System.Drawing.Size ([Win.Api]::GetSystemMetrics(0)), ([Win.Api]::GetSystemMetrics(1))
   $frames = 1..$count | ForEach-Object { New-Object System.Drawing.Bitmap $size.Width, $size.Height }
   $pens = $frames | ForEach-Object { [System.Drawing.Graphics]::FromImage($_) }
   & $press
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  $times = foreach ($g in $pens) { $g.CopyFromScreen(0, 0, 0, 0, $size); $clock.ElapsedMilliseconds }
+  $times = foreach ($g in $pens) { & $during; $g.CopyFromScreen(0, 0, 0, 0, $size); $clock.ElapsedMilliseconds }
   "Съёмка ${name}: $($times -join ' ') мс"
   foreach ($i in 0..($count - 1)) { (New-Object System.Drawing.Bitmap $frames[$i], 320, 240).Save("$PWD\film-$name-$('{0:d2}' -f $i).png") }
 }
 $pad = Start-Process notepad -PassThru -WindowStyle Maximized; Start-Sleep 4
 MoveTo 400 400; Start-Sleep 1
-Film 'open' 40 { Keys 44 }
+# Ctrl и Shift ещё зажаты и повторяются, как у живого человека
+Film 'open' 40 { foreach ($k in $CTRL, $SHIFT, 81) { [Win.Api]::keybd_event($k, 0, 0, 0) } } { foreach ($k in $CTRL, $SHIFT) { [Win.Api]::keybd_event($k, 0, 0, 0) } }
+foreach ($k in 81, $SHIFT, $CTRL) { [Win.Api]::keybd_event($k, 0, 2, 0) }
 Start-Sleep 1
 Film 'close' 30 { Keys $ESC }
 $pad | Stop-Process -Force; Start-Sleep 2

@@ -542,6 +542,18 @@ enum Ev {
     Paint,
 }
 
+impl Ev {
+    /// Человек уже взялся за дело, и анимацию пора обрывать. Клавиши от самого сочетания, которые
+    /// ещё не отпустили, не в счёт: Windows повторяет их, пока они зажаты.
+    fn is_hurry(&self) -> bool {
+        match self {
+            Ev::Down(..) | Ev::Middle => true,
+            Ev::Key(k) => matches!(*k, VK_ESCAPE | VK_RETURN | VK_SPACE | VK_TAB) || (VK_1.0..=VK_5.0).contains(&k.0),
+            _ => false,
+        }
+    }
+}
+
 thread_local! {
     static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
 }
@@ -1252,7 +1264,7 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
         flow.place();
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         // Кто торопится, может выделять сразу.
-        flow.run(1.0, || EVENTS.with_borrow(|q| q.iter().any(|e| matches!(e, Ev::Down(..) | Ev::Key(_)))));
+        flow.run(1.0, || EVENTS.with_borrow(|q| q.iter().any(|e| e.is_hurry())));
     }
     shot.dirty = vec![all];
     shot.paint()?;
@@ -1442,6 +1454,14 @@ mod tests {
         let widest = (0..=100).map(|i| i as f32 / 100.0).map(|t| t - hole_progress(t)).fold(0.0, f32::max);
         assert!(widest > 0.25, "тень должна занимать заметную часть экрана, а не {widest}");
         assert!((0..100).all(|i| hole_progress(i as f32 / 100.0) <= i as f32 / 100.0 + 0.02), "окошко не обгоняет тень");
+    }
+
+    #[test]
+    fn held_hotkey_does_not_cut_animation() {
+        for key in [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_MENU, VK_SNAPSHOT, VK_S, VK_Q] {
+            assert!(!Ev::Key(key).is_hurry(), "{key:?}");
+        }
+        assert!(Ev::Key(VK_ESCAPE).is_hurry() && Ev::Key(VK_1).is_hurry() && Ev::Down(0, 0).is_hurry());
     }
 
     #[test]
