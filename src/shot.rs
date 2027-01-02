@@ -615,6 +615,28 @@ enum Drag {
     Draw,
 }
 
+/// Затемнение одного монитора: плавно появляется под курсором и уходит вслед за ним.
+struct Veil {
+    monitor: Area,
+    /// Окошко, которое было на мониторе, когда курсор его покинул.
+    hole: Area,
+    /// 0 — светло, 1 — затемнено.
+    level: Spring,
+    /// Какая непрозрачность уже нарисована.
+    drawn: u8,
+}
+
+impl Veil {
+    fn new(monitor: Area, level: f32) -> Self {
+        let level = Spring::new(level, 0.34, 1.0, 0.01);
+        Self { monitor, hole: Area::default(), drawn: (level.x * SHADE as f32) as u8, level }
+    }
+
+    fn alpha(&self) -> u8 {
+        (self.level.x.clamp(0.0, 1.0) * SHADE as f32).round() as u8
+    }
+}
+
 struct Shot {
     hwnd: HWND,
     gfx: Gfx,
@@ -642,10 +664,43 @@ struct Shot {
     /// Масштаб и границы монитора под курсором.
     k: f32,
     monitor: Area,
+    /// Затемнение монитора под курсором и тех, что ещё светлеют после него.
+    veil: Veil,
+    leaving: Vec<Veil>,
     dirty: Vec<Area>,
 }
 
 impl Shot {
+    fn new(hwnd: HWND, gfx: Gfx, screen: Canvas, origin: (i32, i32), windows: Vec<Area>, animations: bool) -> Result<Self> {
+        let all = Area { l: 0, t: 0, r: screen.w, b: screen.h };
+        Ok(Self {
+            hwnd,
+            gfx,
+            frame: unsafe { Canvas::new(screen.w, screen.h)? },
+            screen,
+            all,
+            origin,
+            windows,
+            hole: [Spring::new(0.0, 0.26, 0.86, 0.3); 4],
+            drawn: Area::default(),
+            animations,
+            cursor: (0, 0),
+            drag: Drag::None,
+            shapes: Vec::new(),
+            undone: Vec::new(),
+            tool: None,
+            last_tool: 0,
+            color: 0,
+            width: 1,
+            hot: None,
+            k: 1.0,
+            monitor: Area::default(),
+            veil: Veil::new(Area::default(), 1.0),
+            leaving: Vec::new(),
+            dirty: Vec::new(),
+        })
+    }
+
     fn bar(&self) -> Area {
         bar_place(&self.monitor, self.k)
     }
@@ -714,7 +769,23 @@ impl Shot {
     fn animate(&mut self, dt: f32) -> bool {
         self.hole.iter_mut().for_each(|s| s.step(dt));
         self.redraw_hole();
-        self.hole.iter().any(|s| !s.settled())
+        let (animations, hole) = (self.animations, self.drawn);
+        let mut moving = self.hole.iter().any(|s| !s.settled());
+        for (i, v) in std::iter::once(&mut self.veil).chain(&mut self.leaving).enumerate() {
+            if animations {
+                v.level.step(dt);
+            } else {
+                v.level.snap();
+            }
+            moving |= !v.level.settled();
+            if v.alpha() != v.drawn {
+                v.drawn = v.alpha();
+                // Окошко не темнеет, перерисовывать его незачем.
+                self.dirty.extend(around(&v.monitor, if i == 0 { &hole } else { &v.hole }));
+            }
+        }
+        self.leaving.retain(|v| v.drawn > 0);
+        moving
     }
 
     unsafe fn find_monitor(&mut self) {
@@ -724,23 +795,69 @@ impl Shot {
         let _ = GetMonitorInfoW(m, &mut info);
         let (r, o) = (info.rcMonitor, self.origin);
         let monitor = Area { l: r.left - o.0, t: r.top - o.1, r: r.right - o.0, b: r.bottom - o.1 };
-        if monitor != self.monitor {
-            // Затемнение и панель переезжают вслед за курсором.
-            self.mark(self.monitor);
-            let (mut dx, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.k = dx as f32 / 96.0;
-            self.monitor = monitor;
-            self.mark(monitor);
+        let (mut dx, mut dy) = (96, 96);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        self.enter(monitor, dx as f32 / 96.0);
+    }
+
+    /// Курсор перешёл на монитор: панель, окошко и затемнение переезжают туда.
+    fn enter(&mut self, monitor: Area, k: f32) {
+        if monitor == self.monitor {
+            return;
+        }
+        let first = self.monitor.is_empty();
+        if !first {
+            self.mark_bar();
+            self.mark_hole();
+        }
+        // Если этот монитор ещё не успел посветлеть, продолжаем с того же места.
+        let back = self.leaving.iter().position(|v| v.monitor == monitor).map(|i| self.leaving.swap_remove(i));
+        let mut veil = back.unwrap_or_else(|| Veil::new(monitor, if first { 1.0 } else { 0.0 }));
+        veil.level.target = 1.0;
+        let mut old = std::mem::replace(&mut self.veil, veil);
+        if !first {
+            old.hole = self.drawn;
+            old.level.target = 0.0;
+            self.leaving.push(old);
+        }
+        (self.monitor, self.k) = (monitor, k);
+        // Окошко появляется сразу на месте: летело бы оно с соседнего экрана, этот успел бы потемнеть.
+        let target = self.target_at_cursor();
+        for (s, v) in self.hole.iter_mut().zip([target.l, target.t, target.r, target.b]) {
+            s.target = v as f32;
+            s.snap();
+        }
+        let before = std::mem::replace(&mut self.drawn, target);
+        if let Some(v) = self.leaving.last().filter(|_| !first) {
+            debug_assert_eq!(v.hole, before);
+        }
+        // Окошко могло быть на этом мониторе в другом месте: прежнее надо затемнить как всё вокруг.
+        self.mark(self.veil.hole);
+        self.mark(target);
+        self.mark_hole();
+        self.mark_bar();
+    }
+
+    /// Рамка окошка и плашка с размером.
+    fn mark_hole(&mut self) {
+        let by = (3.0 * self.k).ceil() as i32;
+        for a in changed_edges(&self.drawn, &self.drawn, by) {
+            self.mark(a);
+        }
+        if let Some((label, _)) = self.label(&self.drawn) {
+            self.mark(label.grow(2));
         }
     }
 
     /// Окошко наводится на окно под курсором, а при рисовании открыт весь монитор.
     fn aim_at_cursor(&mut self) {
+        self.aim(self.target_at_cursor(), false);
+    }
+
+    fn target_at_cursor(&self) -> Area {
         let (x, y) = self.cursor;
         let window = self.windows.iter().find(|w| self.tool.is_none() && w.has(x, y));
-        let area = window.copied().unwrap_or(self.monitor).cut(&self.all);
-        self.aim(area, false);
+        window.copied().unwrap_or(self.monitor).cut(&self.all)
     }
 
     unsafe fn set_cursor(&self) {
@@ -952,10 +1069,16 @@ impl Shot {
         let f = &self.frame;
         BitBlt(f.dc, d.l, d.t, d.w(), d.h(), Some(self.screen.dc), d.l, d.t, SRCCOPY)?;
         // Соседние мониторы не затемняем: там сейчас ничего не происходит.
-        for a in around(&d.cut(&self.monitor), &self.drawn) {
-            if !a.is_empty() {
-                let blend = BLENDFUNCTION { SourceConstantAlpha: SHADE, ..Default::default() };
-                let _ = AlphaBlend(f.dc, a.l, a.t, a.w(), a.h(), self.black(), 0, 0, 1, 1, blend);
+        for (i, v) in std::iter::once(&self.veil).chain(&self.leaving).enumerate() {
+            let part = d.cut(&v.monitor);
+            if part.is_empty() {
+                continue;
+            }
+            for a in around(&part, if i == 0 { &self.drawn } else { &v.hole }) {
+                if !a.is_empty() {
+                    let blend = BLENDFUNCTION { SourceConstantAlpha: v.drawn, ..Default::default() };
+                    let _ = AlphaBlend(f.dc, a.l, a.t, a.w(), a.h(), self.black(), 0, 0, 1, 1, blend);
+                }
             }
         }
         self.gfx.on(f.dc, &d, |band| self.overlay(band))?;
@@ -972,6 +1095,10 @@ impl Shot {
     }
 
     unsafe fn show(&self, d: &Area) {
+        if self.hwnd.is_invalid() {
+            // В тестах окна нет, смотрим сразу на кадр.
+            return;
+        }
         let dc = GetDC(Some(self.hwnd));
         let _ = BitBlt(dc, d.l, d.t, d.w(), d.h(), Some(self.frame.dc), d.l, d.t, SRCCOPY);
         ReleaseDC(Some(self.hwnd), dc);
@@ -1221,30 +1348,7 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     // Сначала окно прозрачное: пустой кадр не мигнёт.
     SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
     let all = Area { l: 0, t: 0, r: w, b: h };
-    let mut shot = Shot {
-        hwnd,
-        gfx: Gfx::new(w)?,
-        screen,
-        frame: Canvas::new(w, h)?,
-        all,
-        origin,
-        windows,
-        hole: [Spring::new(0.0, 0.26, 0.86, 0.3); 4],
-        drawn: Area::default(),
-        animations: animations_enabled(),
-        cursor: (0, 0),
-        drag: Drag::None,
-        shapes: Vec::new(),
-        undone: Vec::new(),
-        tool: None,
-        last_tool: 0,
-        color: 0,
-        width: 1,
-        hot: None,
-        k: 1.0,
-        monitor: Area::default(),
-        dirty: Vec::new(),
-    };
+    let mut shot = Shot::new(hwnd, Gfx::new(w)?, screen, origin, windows, animations_enabled())?;
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
     shot.cursor = (p.x - origin.0, p.y - origin.1);
@@ -1462,6 +1566,81 @@ mod tests {
             assert!(!Ev::Key(key).is_hurry(), "{key:?}");
         }
         assert!(Ev::Key(VK_ESCAPE).is_hurry() && Ev::Key(VK_1).is_hurry() && Ev::Down(0, 0).is_hurry());
+    }
+
+    /// Два монитора рядом, второй ниже. На каждом по окну.
+    unsafe fn two_screens() -> (Shot, [Area; 2], [Area; 2]) {
+        let screen = Canvas::new(1000, 400).unwrap();
+        std::slice::from_raw_parts_mut(screen.bits, 1000 * 400 * 4).fill(200);
+        let monitors = [Area { l: 0, t: 0, r: 500, b: 300 }, Area { l: 500, t: 100, r: 1000, b: 400 }];
+        let windows = [Area { l: 50, t: 80, r: 400, b: 280 }, Area { l: 560, t: 180, r: 900, b: 380 }];
+        let shot = Shot::new(HWND::default(), Gfx::new(1000).unwrap(), screen, (0, 0), windows.to_vec(), true).unwrap();
+        (shot, monitors, windows)
+    }
+
+    #[test]
+    fn crossing_monitors_does_not_flicker() {
+        unsafe {
+            let (mut shot, monitors, windows) = two_screens();
+            let light = |s: &Shot, x: i32, y: i32| s.frame.pixels()[((y * 1000 + x) * 4) as usize] as i32;
+            // Кадр, нарисованный по частям, обязан совпасть с нарисованным целиком.
+            let same_as_full = |s: &mut Shot, when: &str| {
+                let partial = s.frame.pixels().to_vec();
+                s.dirty = vec![s.all];
+                s.paint().unwrap();
+                let wrong = partial.chunks(4).zip(s.frame.pixels().chunks(4)).position(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 1));
+                assert!(wrong.is_none(), "{when}: забыли перерисовать точку {:?}", wrong.map(|i| (i % 1000, i / 1000)));
+            };
+            shot.cursor = (200, 200);
+            shot.enter(monitors[0], 1.0);
+            shot.dirty = vec![shot.all];
+            shot.paint().unwrap();
+            let dark = light(&shot, 20, 200);
+            assert!(dark < 120 && light(&shot, 200, 200) == 200 && light(&shot, 950, 250) == 200);
+
+            // Туда и обратно, в том числе на полпути анимации.
+            let mut rest = true;
+            for (to, frames) in [(1usize, 60), (0, 60), (1, 4), (0, 3), (1, 60)] {
+                let from = 1 - to;
+                let (x, y) = [(200, 200), (700, 280)][to];
+                let (inside, near) = ((x, y), [(20, 200), (950, 250)]);
+                shot.cursor = (x, y);
+                shot.enter(monitors[to], 1.0);
+                let mut before = near.map(|(x, y)| light(&shot, x, y));
+                for frame in 0..frames {
+                    shot.animate(1.0 / 60.0);
+                    shot.paint().unwrap();
+                    assert_eq!(light(&shot, inside.0, inside.1), 200, "окно под курсором потемнело, кадр {frame}");
+                    let now = near.map(|(x, y)| light(&shot, x, y));
+                    for (b, n) in before.iter().zip(now) {
+                        assert!((b - n).abs() < 25, "скачок яркости {b} → {n}, кадр {frame}");
+                    }
+                    // На полпути пружину разворачивает не сразу, это инерция, а не мерцание.
+                    let right_way = now[to] <= before[to] + 1 && now[from] + 1 >= before[from];
+                    assert!(right_way || !rest, "яркость идёт не в ту сторону");
+                    before = now;
+                }
+                same_as_full(&mut shot, &format!("монитор {to}, {frames} кадров"));
+                rest = frames == 60;
+                if frames == 60 {
+                    assert_eq!((before[to], before[from]), (dark, 200));
+                }
+            }
+            assert_eq!(shot.target(), windows[1]);
+
+            // При рисовании открыт весь монитор, переход его не затемняет.
+            shot.set_tool(Some(0));
+            for to in [0usize, 1] {
+                shot.cursor = [(200, 200), (700, 280)][to];
+                shot.enter(monitors[to], 1.0);
+                for _ in 0..60 {
+                    shot.animate(1.0 / 60.0);
+                    shot.paint().unwrap();
+                }
+                assert_eq!([light(&shot, 20, 200), light(&shot, 950, 250)], [200, 200]);
+                same_as_full(&mut shot, "рисование");
+            }
+        }
     }
 
     #[test]
