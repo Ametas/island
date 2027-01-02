@@ -13,10 +13,16 @@ Add-Type -Namespace Win -Name Api -MemberDefinition @'
 $middle = [int]([Win.Api]::GetSystemMetrics(0) / 2)
 $exe = "$PWD\target\release\ostrov.exe"
 
-function Check($name, $ok) { if (-not $ok) { Shot 'live-failed'; throw "Не прошло: $name" }; "OK: $name" }
-function Move($x, $y) { [Win.Api]::SetCursorPos($x, $y) | Out-Null; [Win.Api]::mouse_event(1, 0, 0, 0, 0) }
+$script:failed = 0
+function Check($name, $ok) {
+  if ($ok) { return "OK: $name" }
+  $script:failed++
+  Shot "live-failed-$script:failed"
+  "Не прошло: $name"
+}
+function MoveTo($x, $y) { [Win.Api]::SetCursorPos($x, $y) | Out-Null; [Win.Api]::mouse_event(1, 0, 0, 0, 0) }
 function Click($x, $y) {
-  Move ($middle + $x) $y
+  MoveTo ($middle + $x) $y
   Start-Sleep -Milliseconds 400
   [Win.Api]::mouse_event(2, 0, 0, 0, 0); [Win.Api]::mouse_event(4, 0, 0, 0, 0)
   Start-Sleep 1
@@ -27,7 +33,7 @@ function Keys([int[]]$keys) {
   foreach ($k in $keys) { [Win.Api]::keybd_event($k, 0, 2, 0) }
   Start-Sleep -Milliseconds 60
 }
-function Type($text) { foreach ($c in $text.ToUpper().ToCharArray()) { Keys @([int]$c) } ; Start-Sleep -Milliseconds 700 }
+function TypeText($text) { foreach ($c in $text.ToUpper().ToCharArray()) { Keys @([int]$c) } ; Start-Sleep -Milliseconds 700 }
 function Shot($name) {
   $bmp = New-Object System.Drawing.Bitmap 420, 460
   [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($middle - 210, 0, 0, 0, $bmp.Size)
@@ -44,12 +50,12 @@ function Report($name) {
 $ALT = 18; $SPACE = 32; $CTRL = 17; $SHIFT = 16; $WIN = 91; $ENTER = 13; $ESC = 27
 
 # ---- Островок ----
-Move 5 400
+MoveTo 5 400
 $p = Start-Process $exe -PassThru
 Report 'Запуск'
 Report 'Свёрнут'
 Shot 'live-compact'
-Move $middle 24
+MoveTo $middle 24
 Report 'Раскрыт'
 Shot 'live-open'
 Click 137 36; Shot 'live-settings'
@@ -59,7 +65,7 @@ Check 'запрет сна включён' ((powercfg /requests | Out-String) -m
 Click 100 (8 + 58 + 34 * 2 + 17)
 Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
 Click 100 (8 + 58 + 34 * 4 + 23); Start-Sleep 8; Shot 'live-update'
-Move 5 400
+MoveTo 5 400
 
 # ---- Поиск ----
 Set-Clipboard 'пусто'
@@ -68,7 +74,7 @@ $w = [Win.Api]::GetForegroundWindow(); "Активное окно: $(Title $w)"
 Keys $ALT, $SPACE; Start-Sleep 1
 Shot 'live-search'
 Check 'строка поиска в фокусе' ((Title ([Win.Api]::GetForegroundWindow())) -eq 'Островок')
-Type '12'; Keys $SHIFT, 56; Type '12'; Shot 'live-calc'
+TypeText '12'; Keys $SHIFT, 56; TypeText '12'; Shot 'live-calc'
 Keys $ENTER; Start-Sleep 1
 Check "калькулятор скопировал 144, в буфере $(Get-Clipboard)" ((Get-Clipboard) -eq '144')
 Check 'фокус вернулся' ([Win.Api]::GetForegroundWindow() -eq $w)
@@ -81,7 +87,7 @@ Check 'окно закреплено' ([Win.Api]::GetWindowLongW($w, -20) -band 
 Keys $WIN, $CTRL, 84; Start-Sleep 1
 Check 'окно откреплено' (-not ([Win.Api]::GetWindowLongW($w, -20) -band 8))
 
-Keys $ALT, $SPACE; Start-Sleep 1; Type 'RUST ISLAND'; Keys $ENTER; Start-Sleep 5
+Keys $ALT, $SPACE; Start-Sleep 1; TypeText 'RUST ISLAND'; Keys $ENTER; Start-Sleep 5
 $found = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'rust( |%20|\+)island' }
 Check "поиск ушёл в браузер: $($found[0].CommandLine)" $found
 Get-Process msedge, chrome, firefox, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -103,3 +109,4 @@ Check 'установленный запущен' (Get-Process ostrov | Where-Ob
 Shot 'live-installed'
 Start-Process "$dir\ostrov.exe" -ArgumentList '--uninstall'; Start-Sleep 2; Keys $ENTER; Start-Sleep 7
 Check 'всё удалено' (-not (Test-Path $dir) -and -not (Test-Path $key) -and -not (Test-Path $link) -and -not (Get-Process ostrov -ErrorAction SilentlyContinue))
+if ($script:failed) { throw "Не прошло проверок: $script:failed" }
