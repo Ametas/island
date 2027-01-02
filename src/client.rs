@@ -83,11 +83,14 @@ unsafe fn image_path(pid: u32) -> Option<String> {
 /// Открывает файл или ссылку без системных окон с ошибками.
 pub fn launch(target: &str) -> bool {
     let target = HSTRING::from(target);
+    // Иначе программа унаследовала бы папку островка, например System32 при автозапуске.
+    let home = HSTRING::from(std::env::var_os("USERPROFILE").unwrap_or_default());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI,
         lpVerb: w!("open"),
         lpFile: PCWSTR(target.as_ptr()),
+        lpDirectory: PCWSTR(home.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

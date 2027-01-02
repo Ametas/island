@@ -131,13 +131,22 @@ pub const TOGGLE_H: f32 = 34.0;
 const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
 
 /// Функции на второй вкладке настроек.
-pub const FEATURES: [&str; 4] =
-    ["Поиск: Alt + Пробел", "Закрепить окно: Win + Ctrl + T", "Не давать компьютеру уснуть", "Проверять обновления"];
+/// Номер функции — это её бит в сохранённых настройках, поэтому новые добавляем в конец.
+pub const FEATURES: [&str; 5] = [
+    "Поиск: Alt + Пробел",
+    "Закрепить окно: Win + Ctrl + T",
+    "Не давать компьютеру уснуть",
+    "Проверять обновления",
+    "Терминал: Alt + ~",
+];
+/// Порядок на экране.
+pub const FEATURE_ROWS: [usize; 5] = [SEARCH, PIN, TERMINAL, AWAKE, UPDATES];
 pub const SEARCH: usize = 0;
 pub const PIN: usize = 1;
 pub const AWAKE: usize = 2;
 pub const UPDATES: usize = 3;
-pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES;
+pub const TERMINAL: usize = 4;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL;
 pub const FEATURES_Y: f32 = 58.0;
 pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
 pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
@@ -231,9 +240,9 @@ pub struct Model {
     pub page: Spring,
     pub hit: Option<Hit>,
     features: u32,
-    pub feature_toggles: [Spring; 4],
+    pub feature_toggles: [Spring; 5],
     /// Горячие клавиши, которые занял кто-то другой.
-    pub busy: [bool; 2],
+    pub busy: [bool; 3],
     pub update: Update,
     pub search: Search,
     search_open: bool,
@@ -291,8 +300,8 @@ impl Model {
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
             features: 0,
-            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 4],
-            busy: [false; 2],
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 5],
+            busy: [false; 3],
             update: Update::Idle,
             search: Search::default(),
             search_open: false,
@@ -522,8 +531,8 @@ impl Model {
             }
             if self.settings == 2 {
                 let row = (y - FEATURES_Y) / TOGGLE_H;
-                if row >= 0.0 && (row as usize) < FEATURES.len() {
-                    return Some(Hit::Feature(row as usize));
+                if let (true, Some(i)) = (row >= 0.0, FEATURE_ROWS.get(row as usize)) {
+                    return Some(Hit::Feature(*i));
                 }
                 return (y > VERSION_Y && x > HOVER_W - VERSION_BUTTON.0 - 24.0).then_some(Hit::Version);
             }
@@ -1020,7 +1029,7 @@ mod tests {
         m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
         m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
-        let y = TOP + FEATURES_Y + TOGGLE_H * (AWAKE as f32 + 0.5);
+        let y = TOP + FEATURES_Y + TOGGLE_H * 3.5;
         assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
         assert!(m.feature(AWAKE) && m.feature(SEARCH));
 

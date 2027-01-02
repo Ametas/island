@@ -60,11 +60,11 @@ Report 'Раскрыт'
 Shot 'live-open'
 Click 137 36; Shot 'live-settings'
 Click 20 36; Shot 'live-features'
-Click 100 (8 + 58 + 34 * 2 + 17)
+Click 100 (8 + 58 + 34 * 3 + 17)
 Check 'запрет сна включён' ((powercfg /requests | Out-String) -match 'ostrov')
-Click 100 (8 + 58 + 34 * 2 + 17)
+Click 100 (8 + 58 + 34 * 3 + 17)
 Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
-Click 100 (8 + 58 + 34 * 4 + 23); Start-Sleep 8; Shot 'live-update'
+Click 100 (8 + 58 + 34 * 5 + 23); Start-Sleep 8; Shot 'live-update'
 MoveTo 5 400
 
 # ---- Поиск ----
@@ -87,6 +87,13 @@ Keys $WIN, $CTRL, 84; Start-Sleep 1; Shot 'live-pin'
 Check 'окно закреплено' ([Win.Api]::GetWindowLongW($w, -20) -band 8)
 Keys $WIN, $CTRL, 84; Start-Sleep 1
 Check 'окно откреплено' (-not ([Win.Api]::GetWindowLongW($w, -20) -band 8))
+
+# ---- Терминал ----
+Keys $ALT, 0xC0; Start-Sleep 5
+$t = [Win.Api]::GetForegroundWindow()
+$term = Get-Process WindowsTerminal -ErrorAction SilentlyContinue
+"Терминалы: $($term.Id), папка нового cmd/pwsh: $(Title $t)"
+Check "терминал открылся: $(Title $t)" ($t -ne $w -and ($term | Where-Object MainWindowHandle -eq $t))
 
 Keys $ALT, $SPACE; Start-Sleep 1; TypeText 'RUST ISLAND'; Keys $ENTER; Start-Sleep 5
 $found = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'rust( |%20|\+)island' }

@@ -14,19 +14,20 @@ use windows::{
 
 pub const SEARCH_KEY: usize = 0;
 pub const PIN_KEY: usize = 1;
+pub const TERMINAL_KEY: usize = 2;
 
 #[derive(Default)]
 pub struct Hotkeys {
-    have: [bool; 2],
+    have: [bool; 3],
     /// Запасной путь для Win + Ctrl + T, если обычная регистрация не удалась.
     hook: Option<Hook>,
 }
 
 impl Hotkeys {
     /// Приводит регистрацию к желаемой. Возвращает клавиши, которые заняты другой программой.
-    pub fn sync(&mut self, hwnd: HWND, want: [bool; 2]) -> [bool; 2] {
-        let keys = [(MOD_ALT, VK_SPACE), (MOD_WIN | MOD_CONTROL, VK_T)];
-        let mut busy = [false; 2];
+    pub fn sync(&mut self, hwnd: HWND, want: [bool; 3]) -> [bool; 3] {
+        let keys = [(MOD_ALT, VK_SPACE), (MOD_WIN | MOD_CONTROL, VK_T), (MOD_ALT, VK_OEM_3)];
+        let mut busy = [false; 3];
         for (i, (mods, key)) in keys.into_iter().enumerate() {
             unsafe {
                 let hooked = i == PIN_KEY && self.hook.is_some();
@@ -46,6 +47,11 @@ impl Hotkeys {
         }
         busy
     }
+}
+
+/// Новое окно Windows Terminal. `false` — его нет в системе.
+pub fn terminal() -> bool {
+    launch("wt.exe")
 }
 
 /// Не даёт уснуть компьютеру и погаснуть экрану, пока включено. Снимается само при выходе.

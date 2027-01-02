@@ -648,14 +648,21 @@ impl Painter<'_> {
     }
 
     unsafe fn features(&self, m: &Model, l: f32) {
-        for (i, name) in FEATURES.iter().enumerate() {
-            let busy = m.busy.get(i).is_some_and(|b| *b) && m.feature(i);
+        for (row, i) in FEATURE_ROWS.into_iter().enumerate() {
+            let name = FEATURES[i];
+            let key = match i {
+                TERMINAL => Some(crate::tools::TERMINAL_KEY),
+                SEARCH | PIN => Some(i),
+                _ => None,
+            };
+            let busy = key.is_some_and(|k| m.busy[k]) && m.feature(i);
             let name = match (busy, i) {
                 (true, SEARCH) => "Alt + Пробел занят, закрой PowerToys",
+                (true, TERMINAL) => "Alt + ~ занят, закрой PowerToys",
                 (true, _) => "Win + Ctrl + T не работает",
                 _ => name,
             };
-            let y = TOP + FEATURES_Y + TOGGLE_H * i as f32;
+            let y = TOP + FEATURES_Y + TOGGLE_H * row as f32;
             self.row(m, Hit::Feature(i), name, !busy, m.feature_toggles[i].x, l, y);
         }
         let y = TOP + VERSION_Y;
@@ -1116,7 +1123,7 @@ mod tests {
             m.click((CANVAS_W - HOVER_W) / 2.0 + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         };
         add("o-features", &|m| { features(m); m.update = Update::Available("0.6.0".into()) }, None);
-        add("p-features-mid", &|m| { features(m); m.busy = [true, false] }, Some(8));
+        add("p-features-mid", &|m| { features(m); m.busy = [true, false, false] }, Some(8));
         add("q-search-empty", &|m| m.set_search(true, 0.0), None);
         add("r-search-calc", &|m| { m.set_search(true, 0.0); m.insert("1299*12-10%", 0.0) }, None);
         add("s-search-url", &|m| { m.set_search(true, 0.0); m.insert("github.com/Ametas", 0.0) }, None);

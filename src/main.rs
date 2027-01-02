@@ -311,7 +311,10 @@ impl Island {
         let setup_dir = install::default_dir();
         if watcher.is_some() {
             model.set_parts(setting("Compact", model::ALL_PARTS));
-            model.set_features(setting("Features", model::DEFAULT_FEATURES));
+            // Функции, которых не было при прошлом сохранении, включаем как по умолчанию.
+            let known = setting("KnownFeatures", 0b1111);
+            let saved = setting("Features", model::DEFAULT_FEATURES);
+            model.set_features(saved | model::DEFAULT_FEATURES & !known);
         } else {
             model.set_setup(Some(Setup { dir: setup_dir.display().to_string(), error: None }));
         }
@@ -362,14 +365,14 @@ impl Island {
 
     /// Занятую клавишу пробуем снова раз в минуту: вдруг PowerToys закрыли.
     fn sync_hotkeys(&mut self) {
-        let want = [self.model.feature(model::SEARCH), self.model.feature(model::PIN)];
+        let want = [model::SEARCH, model::PIN, model::TERMINAL].map(|f| self.model.feature(f));
         let busy = self.hotkeys.sync(self.hwnd, want);
         if busy != self.model.busy {
-            let new = (0..2).find(|&i| busy[i] && !self.model.busy[i]);
+            let new = (0..3).find(|&i| busy[i] && !self.model.busy[i]);
             self.model.busy = busy;
             self.model.redraw = true;
             if let Some(i) = new {
-                let key = ["Alt + Пробел", "Win + Ctrl + T"][i];
+                let key = ["Alt + Пробел", "Win + Ctrl + T", "Alt + ~"][i];
                 let body = "Её держит другая программа, например PowerToys";
                 self.notify(Note::own(Icon::Warning, &format!("Клавиша {key} занята"), body, Action::None));
             }
@@ -509,6 +512,7 @@ impl Island {
             }
             Action::SaveFeatures => {
                 banners::set(OWN, "Features", self.model.features());
+                banners::set(OWN, "KnownFeatures", (1 << model::FEATURES.len()) - 1);
                 self.apply_features();
             }
             Action::CheckUpdate => self.check_update(true),
@@ -588,6 +592,12 @@ impl Island {
             Input::Key(key) => self.key(key),
             Input::Hotkey(tools::SEARCH_KEY) => self.open_search(),
             Input::Hotkey(tools::PIN_KEY) => self.pin(),
+            Input::Hotkey(tools::TERMINAL_KEY) => {
+                if !tools::terminal() {
+                    let body = "Поставь Windows Terminal из Microsoft Store";
+                    self.notify(Note::own(Icon::Warning, "Терминал не найден", body, Action::None));
+                }
+            }
             Input::Blur if self.model.search_open() => self.close_search(false),
             Input::Menu if self.watcher.is_some() => match menu(self.hwnd)? {
                 1 => {
