@@ -168,8 +168,15 @@ Check 'и не вылез во время скриншота' (-not [Win.Find]::
 Whole 'shot-fullscreen'
 Keys $ESC; Start-Sleep 2
 Check 'и после него тоже' (-not [Win.Find]::IsWindowVisible($island))
-$full | Stop-Process -Force; Start-Sleep 3
-Check 'вернулся, когда программа закрылась' ([Win.Find]::IsWindowVisible($island))
+$w = [Win.Api]::GetForegroundWindow()
+$full | Stop-Process -Force
+# Отсчёт с момента, когда окно программы действительно исчезло.
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while ([Win.Find]::IsWindowVisible($w) -and $clock.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
+"Окно программы исчезло через $($clock.ElapsedMilliseconds) мс"
+$clock.Restart()
+while (-not [Win.Find]::IsWindowVisible($island) -and $clock.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
+Check "вернулся через $($clock.ElapsedMilliseconds) мс после закрытия программы" ($clock.ElapsedMilliseconds -lt 2500)
 
 # ---- Поиск ----
 Set-Clipboard 'пусто'
