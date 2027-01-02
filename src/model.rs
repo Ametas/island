@@ -764,6 +764,10 @@ impl Model {
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
         self.peek = None;
+        // Островок уезжает или возвращается: раскрытым его никто не держит.
+        self.pointer = false;
+        self.hover = false;
+        self.hover_at = None;
         if hidden {
             self.queue.clear();
             self.note_live = false;
@@ -1233,7 +1237,7 @@ mod tests {
         m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
         m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
-        let y = TOP + FEATURES_Y + TOGGLE_H * 6.5;
+        let y = TOP + FEATURES_Y + TOGGLE_H * (FEATURE_ROWS.iter().position(|f| *f == AWAKE).unwrap() as f32 + 0.5);
         assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
         assert!(m.feature(AWAKE) && m.feature(SEARCH));
 
