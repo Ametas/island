@@ -22,6 +22,9 @@ pub const METRICS_H: f32 = 218.0;
 
 const HOVER_DELAY: f64 = 0.18;
 const BLINK: f64 = 0.53;
+/// Сколько островок, раскрытый поверх полноэкранной программы, ждёт курсор и сколько живёт без него.
+const PEEK_WAIT: f64 = 3.0;
+const PEEK_LEFT: f64 = 1.0;
 pub const SEARCH_DROP: f32 = 0.3;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
@@ -138,7 +141,7 @@ const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
 
 /// Функции на второй вкладке настроек.
 /// Номер функции — это её бит в сохранённых настройках, поэтому новые добавляем в конец.
-pub const FEATURES: [&str; 8] = [
+pub const FEATURES: [&str; 9] = [
     "Поиск",
     "Закрепить окно",
     "Не давать компьютеру уснуть",
@@ -147,9 +150,10 @@ pub const FEATURES: [&str; 8] = [
     "Полоска ярлыков",
     "Скриншот",
     "Открывать вместо «Ножниц»",
+    "Полоска поверх игр и видео",
 ];
 /// Порядок на экране.
-pub const FEATURE_ROWS: [usize; 8] = [SEARCH, PIN, TERMINAL, SHOT, SNIPPING, DOCK, AWAKE, UPDATES];
+pub const FEATURE_ROWS: [usize; 9] = [SEARCH, PIN, TERMINAL, SHOT, SNIPPING, DOCK, STRIP, AWAKE, UPDATES];
 /// Функция → номер её сочетания клавиш.
 pub fn key_of(feature: usize) -> Option<usize> {
     KEY_FEATURES.iter().position(|f| *f == feature)
@@ -166,7 +170,9 @@ pub const TERMINAL: usize = 4;
 pub const DOCK: usize = 5;
 pub const SHOT: usize = 6;
 pub const SNIPPING: usize = 7;
-pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK | 1 << SHOT | 1 << SNIPPING;
+/// В полноэкранной программе остаётся полоска у края, а не пустое место.
+pub const STRIP: usize = 8;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK | 1 << SHOT | 1 << SNIPPING | 1 << STRIP;
 pub const FEATURES_Y: f32 = 58.0;
 pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
 pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
@@ -275,7 +281,7 @@ pub struct Model {
     pub page: Spring,
     pub hit: Option<Hit>,
     features: u32,
-    pub feature_toggles: [Spring; 8],
+    pub feature_toggles: [Spring; 9],
     /// Горячие клавиши, которые занял кто-то другой.
     pub busy: [bool; 4],
     pub keys: [Combo; 4],
@@ -306,7 +312,10 @@ pub struct Model {
     pointer: bool,
     hover_at: Option<f64>,
     hover: bool,
+    /// Впереди полноэкранная программа.
     pub hidden: bool,
+    /// До какого времени островок раскрыт поверх неё; под курсором время не идёт.
+    peek: Option<f64>,
     tucked: bool,
 }
 
@@ -348,7 +357,7 @@ impl Model {
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
             features: 0,
-            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 8],
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 9],
             busy: [false; 4],
             keys: DEFAULTS,
             recording: None,
@@ -372,6 +381,7 @@ impl Model {
             hover_at: None,
             hover: false,
             hidden: false,
+            peek: None,
             tucked: false,
         };
         m.resize();
@@ -384,7 +394,7 @@ impl Model {
             View::Setup
         } else if self.search_open {
             View::Search
-        } else if self.tucked {
+        } else if self.tucked || (self.hidden && self.feature(STRIP) && self.peek.is_none()) {
             View::Tucked
         } else if self.note_live {
             View::Note
@@ -401,7 +411,7 @@ impl Model {
     }
 
     pub fn concealed(&self) -> bool {
-        self.hidden && !self.asked()
+        self.hidden && !self.feature(STRIP) && !self.asked()
     }
 
     pub fn set_features(&mut self, features: u32) {
@@ -577,7 +587,7 @@ impl Model {
     /// Нужны ли сейчас показатели: `Some(true)` — вместе с диском и видеокартой.
     pub fn wants_metrics(&self) -> Option<bool> {
         match self.view() {
-            _ if self.hidden => None,
+            _ if self.concealed() => None,
             View::Hover => Some(true),
             View::Clock if self.on(CPU) || self.on(RAM) || self.on(NET) => Some(false),
             _ => None,
@@ -587,7 +597,7 @@ impl Model {
     /// Насколько подробно следить за прокси, см. `proxy::Watcher`.
     pub fn wants_proxy(&self) -> u8 {
         match self.view() {
-            _ if self.hidden => 0,
+            _ if self.concealed() => 0,
             View::Hover => 2,
             View::Clock if self.on(PROXY) => 1,
             _ => 0,
@@ -736,8 +746,12 @@ impl Model {
         }
         self.pointer = inside;
         // Полоска отзывается сразу: случайно задеть её не страшно.
-        self.hover = inside && self.tucked;
-        self.hover_at = (inside && !self.tucked).then_some(now + HOVER_DELAY);
+        let strip = self.view() == View::Tucked;
+        self.hover = inside && strip;
+        self.hover_at = (inside && !strip).then_some(now + HOVER_DELAY);
+        if !inside && self.peek.is_some() {
+            self.peek = Some(now + PEEK_LEFT);
+        }
         if !inside {
             // Увёл курсор: оставляем уведомление хотя бы на секунду, а не гасим сразу.
             if self.note_live {
@@ -749,6 +763,7 @@ impl Model {
 
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
+        self.peek = None;
         if hidden {
             self.queue.clear();
             self.note_live = false;
@@ -756,8 +771,37 @@ impl Model {
         self.retarget();
     }
 
+    /// Видна только полоска у края.
     pub fn tucked(&self) -> bool {
-        self.tucked
+        self.view() == View::Tucked
+    }
+
+    /// Средняя кнопка: прячет островок в полоску или достаёт из неё.
+    pub fn toggle_tucked(&mut self, now: f64) {
+        if self.tucked() {
+            self.reveal(now);
+        } else if self.peek.is_some() {
+            self.set_hidden(true);
+        } else {
+            self.set_tucked(true);
+        }
+    }
+
+    /// Достаёт островок из полоски. Поверх полноэкранной программы сразу раскрывает целиком.
+    fn reveal(&mut self, now: f64) {
+        self.set_tucked(false);
+        if self.hidden {
+            self.peek = Some(now + PEEK_WAIT);
+            self.open_page(0);
+            self.retarget();
+        }
+    }
+
+    fn open_page(&mut self, page: u8) {
+        self.hover = true;
+        self.settings = page;
+        self.page.target = page as f32;
+        self.page.snap();
     }
 
     /// Прячет островок за верхний край экрана или возвращает обратно.
@@ -777,7 +821,7 @@ impl Model {
     /// `y` — расстояние от верха окна. Сравниваем с целью, а не с текущим положением,
     /// иначе отскок пружины сам сбрасывал бы наведение.
     pub fn slipped_away(&self, y: f32) -> bool {
-        self.tucked && self.pointer && y >= PEEK_HOVER
+        self.tucked() && self.pointer && y >= PEEK_HOVER
     }
 
     pub fn click(&mut self, x: f32, y: f32, now: f64) -> Option<Action> {
@@ -790,8 +834,8 @@ impl Model {
                 _ => None,
             };
         }
-        if self.tucked {
-            self.set_tucked(false);
+        if self.tucked() {
+            self.reveal(now);
             return None;
         }
         if self.note_live {
@@ -844,6 +888,10 @@ impl Model {
         (self.unread > 0).then_some(Action::OpenTelegram)
     }
 
+    fn peek_deadline(&self) -> Option<f64> {
+        self.peek.filter(|_| !self.pointer && !self.asked())
+    }
+
     fn note_deadline(&self) -> Option<f64> {
         if !self.note_live {
             return None;
@@ -858,10 +906,12 @@ impl Model {
     pub fn tick(&mut self, now: f64) {
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
-            self.hover = true;
-            self.settings = 0;
-            self.page.target = 0.0;
-            self.page.snap();
+            self.open_page(0);
+        }
+        if self.peek_deadline().is_some_and(|t| now >= t) {
+            self.peek = None;
+            self.hover = false;
+            self.hover_at = None;
         }
         if self.note_deadline().is_some_and(|t| now >= t) {
             self.note_live = false;
@@ -891,7 +941,7 @@ impl Model {
     /// Когда проснуться, даже если ничего не произойдёт (кроме смены минуты).
     pub fn deadline(&self) -> Option<f64> {
         let blink = self.search_open.then_some(self.blink_at);
-        [self.hover_at, self.note_deadline(), blink].into_iter().flatten().reduce(f64::min)
+        [self.hover_at, self.note_deadline(), self.peek_deadline(), blink].into_iter().flatten().reduce(f64::min)
     }
 
     fn retarget(&mut self) {
@@ -1193,6 +1243,44 @@ mod tests {
         assert_eq!(m.click(version.0, version.1, 1.0), None);
         m.update = Update::Available("9.0.0".into());
         assert_eq!(m.click(version.0, version.1, 1.0), Some(Action::InstallUpdate("9.0.0".into())));
+    }
+
+    #[test]
+    fn strip_over_fullscreen() {
+        let mut m = Model::new(clock("10:00"));
+        m.set_features(DEFAULT_FEATURES);
+        m.set_hidden(true);
+        assert_eq!((m.view(), m.concealed(), m.wants_metrics()), (View::Tucked, false, None));
+        m.push(note("a"), 0.0);
+        assert_eq!(m.view(), View::Tucked, "в игре сообщения не всплывают");
+
+        m.set_pointer(true, 1.0);
+        assert_eq!(m.click(205.0, 3.0, 1.0), None);
+        assert_eq!((m.view(), m.wants_metrics()), (View::Hover, Some(true)), "щелчок раскрывает сразу целиком");
+        m.tick(3.9);
+        assert_eq!(m.view(), View::Hover);
+        // Навёл курсор: ждём сколько угодно. Увёл: через секунду снова полоска.
+        m.set_pointer(true, 3.9);
+        m.tick(60.0);
+        assert_eq!(m.view(), View::Hover);
+        m.set_pointer(false, 60.0);
+        assert!(m.deadline().is_some_and(|d| d <= 61.0));
+        m.tick(61.0);
+        assert_eq!(m.view(), View::Tucked);
+        m.click(205.0, 3.0, 70.0);
+        m.tick(73.1);
+        assert_eq!(m.view(), View::Tucked, "раскрыл и не тронул — спрятался сам");
+
+        m.toggle_tucked(80.0);
+        assert_eq!(m.view(), View::Hover);
+        m.toggle_tucked(81.0);
+        assert_eq!(m.view(), View::Tucked);
+        m.set_hidden(false);
+        assert_eq!(m.view(), View::Clock, "программа закрылась — островок на месте");
+
+        m.set_features(0);
+        m.set_hidden(true);
+        assert!(m.concealed(), "без полоски прячется полностью, как раньше");
     }
 
     #[test]

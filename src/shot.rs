@@ -78,6 +78,27 @@ fn changed_edges(a: &Area, b: &Area, by: i32) -> [Area; 4] {
     [vertical(a.l, b.l), vertical(a.r, b.r), horizontal(a.t, b.t), horizontal(a.b, b.b)]
 }
 
+/// Часть `d` вне окошка `hole`, четырьмя полосами.
+fn around(d: &Area, hole: &Area) -> [Area; 4] {
+    let p = hole.cut(d);
+    let p = if p.is_empty() { Area { l: d.l, t: d.t, r: d.l, b: d.t } } else { p };
+    [
+        Area { b: p.t, ..*d },
+        Area { t: p.b, ..*d },
+        Area { r: p.l, t: p.t, b: p.b, ..*d },
+        Area { l: p.r, t: p.t, b: p.b, ..*d },
+    ]
+}
+
+/// Откуда течёт затемнение на этом мониторе: из пилюли, а если она на другом — из верхнего края.
+fn source(pill: &Area, monitor: &Area) -> Area {
+    if monitor.has((pill.l + pill.r) / 2, (pill.t + pill.b) / 2) {
+        return *pill;
+    }
+    let (middle, half) = ((monitor.l + monitor.r) / 2, pill.w() / 2);
+    Area { l: middle - half, t: monitor.t, r: middle + half, b: monitor.t + 2 }
+}
+
 // ---- Рисунок --------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -514,6 +535,8 @@ enum Ev {
     Down(i32, i32),
     Up(i32, i32),
     Right,
+    /// Нажали на колёсико.
+    Middle,
     Wheel(i32),
     Key(VIRTUAL_KEY),
     Paint,
@@ -531,6 +554,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_LBUTTONDOWN => push(Ev::Down(x, y)),
         WM_LBUTTONUP => push(Ev::Up(x, y)),
         WM_RBUTTONUP => push(Ev::Right),
+        WM_MBUTTONDOWN => push(Ev::Middle),
         WM_MOUSEWHEEL => push(Ev::Wheel((wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => push(Ev::Key(VIRTUAL_KEY(wp.0 as u16))),
         WM_SETCURSOR | WM_ERASEBKGND => return LRESULT(1),
@@ -631,7 +655,7 @@ impl Shot {
         let size = format!("{} × {}", hole.w(), hole.h());
         let w = ((24.0 + size.chars().count() as f32 * 7.0) * k) as i32;
         let gap = (32.0 * k) as i32;
-        let t = if hole.t - gap > self.all.t { hole.t - gap } else { hole.t + (8.0 * k) as i32 };
+        let t = if hole.t - gap > self.monitor.t { hole.t - gap } else { hole.t + (8.0 * k) as i32 };
         Some((Area { l: hole.l, t, r: hole.l + w, b: t + (24.0 * k) as i32 }, size))
     }
 
@@ -689,13 +713,13 @@ impl Shot {
         let (r, o) = (info.rcMonitor, self.origin);
         let monitor = Area { l: r.left - o.0, t: r.top - o.1, r: r.right - o.0, b: r.bottom - o.1 };
         if monitor != self.monitor {
-            // Панель переезжает вслед за курсором.
-            self.mark_bar();
+            // Затемнение и панель переезжают вслед за курсором.
+            self.mark(self.monitor);
             let (mut dx, mut dy) = (96, 96);
             let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             self.k = dx as f32 / 96.0;
             self.monitor = monitor;
-            self.mark_bar();
+            self.mark(monitor);
         }
     }
 
@@ -801,6 +825,28 @@ impl Shot {
         }
     }
 
+    /// Бросает незаконченное выделение или штрих. `false` — бросать было нечего.
+    unsafe fn abandon(&mut self) -> bool {
+        let label = self.label(&self.drawn);
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::None => return false,
+            Drag::Draw => {
+                if let Some(s) = self.shapes.pop() {
+                    self.mark(s.touched());
+                }
+            }
+            Drag::Select(..) => {
+                if let Some((label, _)) = label {
+                    self.mark(label.grow(2));
+                }
+                self.aim_at_cursor();
+            }
+        }
+        let _ = ReleaseCapture();
+        self.mark_bar();
+        true
+    }
+
     fn undo(&mut self) {
         if let Some(s) = self.shapes.pop() {
             self.mark(s.touched());
@@ -819,6 +865,13 @@ impl Shot {
         }
         self.mark_bar();
         self.aim_at_cursor();
+    }
+
+    /// Между выделением и последним инструментом.
+    fn switch(&mut self) {
+        if self.drag == Drag::None {
+            self.set_tool(if self.tool.is_some() { None } else { Some(self.last_tool) });
+        }
     }
 
     fn set_width(&mut self, width: usize) {
@@ -853,7 +906,7 @@ impl Shot {
                 self.aim(self.all, true);
                 return Some(true);
             }
-            VK_TAB => self.set_tool(if self.tool.is_some() { None } else { Some(self.last_tool) }),
+            VK_TAB => self.switch(),
             VK_Z if ctrl => self.undo(),
             VK_Y if ctrl => {
                 if let Some(s) = self.undone.pop() {
@@ -886,15 +939,8 @@ impl Shot {
         }
         let f = &self.frame;
         BitBlt(f.dc, d.l, d.t, d.w(), d.h(), Some(self.screen.dc), d.l, d.t, SRCCOPY)?;
-        // Затемняем всё вокруг окошка четырьмя полосами.
-        let p = self.drawn.cut(&d);
-        let p = if p.is_empty() { Area { l: d.l, t: d.t, r: d.l, b: d.t } } else { p };
-        for a in [
-            Area { b: p.t, ..d },
-            Area { t: p.b, ..d },
-            Area { r: p.l, t: p.t, b: p.b, ..d },
-            Area { l: p.r, t: p.t, b: p.b, ..d },
-        ] {
+        // Соседние мониторы не затемняем: там сейчас ничего не происходит.
+        for a in around(&d.cut(&self.monitor), &self.drawn) {
             if !a.is_empty() {
                 let blend = BLENDFUNCTION { SourceConstantAlpha: SHADE, ..Default::default() };
                 let _ = AlphaBlend(f.dc, a.l, a.t, a.w(), a.h(), self.black(), 0, 0, 1, 1, blend);
@@ -1018,7 +1064,7 @@ struct Flow {
     pill: Area,
     full: Area,
     /// Окошко без затемнения: раскрывается тем же движением, из середины пилюли.
-    hole: Area,
+    hole: Option<Area>,
     /// 0 — пилюля, 1 — весь экран.
     t: Spring,
 }
@@ -1032,6 +1078,7 @@ const SHADE: u8 = 120;
 
 impl Flow {
     unsafe fn new(pill: Area, full: Area, hole: Area) -> Result<Self> {
+        let (pill, hole) = (source(&pill, &full), Some(hole));
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(flow_proc),
@@ -1055,7 +1102,8 @@ impl Flow {
         let round = mix(p.h(), 0).max(0) + (160.0 * t * (1.0 - t)) as i32;
         let region = CreateRoundRectRgn(0, 0, a.w() + 1, a.h() + 1, round, round);
         let (cx, cy) = ((p.l + p.r) / 2, (p.t + p.b) / 2);
-        let o = self.hole;
+        // Обратно стекает сплошная тень: окошка уже нет, снимок сделан.
+        let o = self.hole.unwrap_or(Area { l: cx, t: cy, r: cx, b: cy });
         let hole = Area { l: mix(cx, o.l), t: mix(cy, o.t), r: mix(cx, o.r), b: mix(cy, o.b) };
         let hole = CreateRectRgn(hole.l - a.l, hole.t - a.t, hole.r - a.l, hole.b - a.t);
         CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
@@ -1063,7 +1111,8 @@ impl Flow {
         SetWindowRgn(self.hwnd, Some(region), true);
         // Чернота тает раньше, чем окно доросло: экран видно почти сразу.
         let fade = (t * 1.5).min(1.0);
-        let alpha = 255.0 + (SHADE as f32 - 255.0) * fade;
+        let end = if self.hole.is_some() { SHADE as f32 } else { 0.0 };
+        let alpha = 255.0 + (end - 255.0) * fade;
         let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA);
         let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), a.l, a.t, a.w(), a.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
@@ -1183,7 +1232,7 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     shot.aim_at_cursor();
     shot.aim(shot.target(), true);
     let on_screen = |a: Area| Area { l: a.l + origin.0, t: a.t + origin.1, r: a.r + origin.0, b: a.b + origin.1 };
-    let full = Area { l: origin.0, t: origin.1, r: origin.0 + w, b: origin.1 + h };
+    let full = on_screen(shot.monitor);
     let mut flow = pill.filter(|_| animations_enabled()).and_then(|p| Flow::new(p, full, on_screen(shot.drawn)).ok());
     // Пока затемнение растёт, под ним неподвижный снимок: окна и видео уже замерли.
     BitBlt(shot.frame.dc, 0, 0, w, h, Some(shot.screen.dc), 0, 0, SRCCOPY)?;
@@ -1206,7 +1255,9 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     let result = work(&mut shot);
     if let Some(flow) = &mut flow {
         // Обратный путь: снимок убираем, затемнение стекает в островок.
-        flow.hole = on_screen(shot.drawn);
+        flow.hole = None;
+        flow.full = on_screen(shot.monitor);
+        flow.pill = pill.map_or(flow.pill, |p| source(&p, &flow.full));
         flow.place();
         // Прозрачное, а не скрытое: смена активного окна посреди анимации её подтормозила бы.
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
@@ -1242,10 +1293,15 @@ unsafe fn work(shot: &mut Shot) -> Result<()> {
                 }
                 Ev::Down(x, y) => shot.down(x, y),
                 Ev::Up(x, y) => shot.up(x, y),
-                // Шаг назад: убираем последний штрих, а когда их нет — выходим.
+                // Шаг назад: бросаем начатое, иначе убираем последний штрих, а когда их нет — выходим.
+                Ev::Right if shot.abandon() => None,
                 Ev::Right if shot.shapes.is_empty() => Some(false),
                 Ev::Right => {
                     shot.undo();
+                    None
+                }
+                Ev::Middle => {
+                    shot.switch();
                     None
                 }
                 Ev::Wheel(d) => {
@@ -1352,6 +1408,22 @@ mod tests {
             let last_row = &data[40..];
             assert_eq!(last_row[..3], [50, 90, 40], "первая строка в файле — нижняя");
         }
+    }
+
+    #[test]
+    fn two_monitors() {
+        let (main, second) = (Area { l: 0, t: 0, r: 1920, b: 1080 }, Area { l: 1920, t: -200, r: 4480, b: 1240 });
+        let pill = Area { l: 860, t: 8, r: 1060, b: 40 };
+        assert_eq!(source(&pill, &main), pill);
+        let from = source(&pill, &second);
+        assert!(second.cut(&from) == from && from.t == -200, "на втором мониторе волна не выходит за его край");
+        // Окно во весь основной монитор: затемнять нечего нигде, а не «только второй».
+        let all = main.union(&second);
+        assert!(around(&all.cut(&main), &main).iter().all(Area::is_empty));
+        // Окно поменьше: затемнение вокруг него и только на его мониторе.
+        let window = Area { l: 100, t: 100, r: 500, b: 400 };
+        let dark: i32 = around(&all.cut(&main), &window).iter().filter(|a| !a.is_empty()).map(|a| a.w() * a.h()).sum();
+        assert_eq!(dark, 1920 * 1080 - 400 * 300);
     }
 
     #[test]

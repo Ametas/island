@@ -63,11 +63,11 @@ Report 'Раскрыт'
 Shot 'live-open'
 Click 137 36; Shot 'live-settings'
 Click 20 36; Shot 'live-features'
-Click 100 (8 + 58 + 34 * 6 + 17)
+Click 100 (8 + 58 + 34 * 7 + 17)
 Check 'запрет сна включён' ((powercfg /requests | Out-String) -match 'ostrov')
-Click 100 (8 + 58 + 34 * 6 + 17)
+Click 100 (8 + 58 + 34 * 7 + 17)
 Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
-Click 100 (8 + 58 + 34 * 8 + 23); Start-Sleep 8; Shot 'live-update'
+Click 100 (8 + 58 + 34 * 9 + 23); Start-Sleep 8; Shot 'live-update'
 MoveTo 5 400
 
 # ---- Своё сочетание ----
@@ -134,7 +134,13 @@ Keys 51; Drag 400 500 520 400
 Keys 52; Drag 560 300 660 380
 Keys 53; Drag 240 420 340 500
 Whole 'shot-drawn'
-Keys 9; Start-Sleep 1
+# Нажатие на колёсико возвращает к выделению, как Tab
+[Win.Api]::mouse_event(32, 0, 0, 0, 0); [Win.Api]::mouse_event(64, 0, 0, 0, 0); Start-Sleep 1
+# Правый клик посреди выделения отменяет его, но не рисунок
+MoveTo 100 200; [Win.Api]::mouse_event(2, 0, 0, 0, 0); MoveTo 300 400; Start-Sleep -Milliseconds 300
+[Win.Api]::mouse_event(8, 0, 0, 0, 0); [Win.Api]::mouse_event(16, 0, 0, 0, 0); Start-Sleep -Milliseconds 300
+[Win.Api]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 1
+Check 'правый клик отменил выделение, скриншотер открыт' (-not $shot.HasExited)
 Drag 200 250 700 550; Start-Sleep 2
 Check 'скриншотер скопировал и закрылся сам' $shot.HasExited
 $image = [System.Windows.Forms.Clipboard]::GetImage()
@@ -161,6 +167,9 @@ Add-Type -Namespace Win -Name Find -MemberDefinition @'
 # $null PowerShell превратил бы в пустую строку, поэтому заголовок указываем явно.
 $island = [Win.Find]::FindWindowW('OstrovWindow', 'Островок')
 Check 'окно островка найдено и видно' ($island -ne [IntPtr]::Zero -and [Win.Find]::IsWindowVisible($island))
+# Сначала с выключенной полоской: островок прячется полностью
+function Toggle($row) { MoveTo 5 400; Start-Sleep 2; MoveTo $middle 24; Start-Sleep 2; Click 137 36; Click 20 36; Click 140 (8 + 58 + 34 * $row + 17); MoveTo 5 400; Start-Sleep 2 }
+Toggle 6
 $form = "Add-Type -AssemblyName System.Windows.Forms; `$f = New-Object Windows.Forms.Form; `$f.FormBorderStyle = 'None'; `$f.WindowState = 'Maximized'; `$f.BackColor = 'SteelBlue'; `$f.Add_Shown({ `$f.Activate() }); `$f.ShowDialog()"
 $full = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form -PassThru -WindowStyle Hidden
 Start-Sleep 7
@@ -183,6 +192,16 @@ while ([Win.Find]::IsWindowVisible($w) -and $clock.ElapsedMilliseconds -lt 10000
 $clock.Restart()
 while (-not [Win.Find]::IsWindowVisible($island) -and $clock.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
 Check "вернулся через $($clock.ElapsedMilliseconds) мс после закрытия программы" ($clock.ElapsedMilliseconds -lt 2500)
+Toggle 6
+$full = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form -PassThru -WindowStyle Hidden
+Start-Sleep 7
+Shot 'live-strip'
+Check 'с полоской островок остаётся' ([Win.Find]::IsWindowVisible($island))
+Click 0 2; Start-Sleep 1; Shot 'live-strip-open'
+$w = [Win.Api]::GetForegroundWindow()
+Check 'щелчок по полоске не отбирает фокус у программы' ($w -ne $island)
+MoveTo 5 400; Start-Sleep 5; Shot 'live-strip-back'
+$full | Stop-Process -Force; Start-Sleep 3
 
 # ---- Поиск ----
 Set-Clipboard 'пусто'

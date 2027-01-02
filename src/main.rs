@@ -492,10 +492,10 @@ impl Island {
         }
         let k = self.renderer.dpi() as f32 / 96.0;
         let left = self.area.left + (self.area.right - self.area.left - self.renderer.size().cx) / 2;
-        let (x, mut y, w, h) = self.model.pill();
+        let (x, mut y, w, mut h) = self.model.pill();
         if self.model.concealed() {
-            // Спрятан за полноэкранной программой: затемнение вытечет из-за верхнего края.
-            y = -h;
+            // Спрятан за полноэкранной программой: затемнение вытечет из верхнего края экрана.
+            (y, h) = (0.0, 2.0);
         }
         let px = |v: f32| (v * k).round() as i32;
         let (l, t) = (left + px(x), self.area.top + px(y));
@@ -713,7 +713,7 @@ impl Island {
                 }
                 self.model.redraw = true;
             }
-            Input::MiddleClick if self.watcher.is_some() => self.model.set_tucked(!self.model.tucked()),
+            Input::MiddleClick if self.watcher.is_some() => self.model.toggle_tucked(now),
             Input::Moved => {
                 let (area, dpi) = placement();
                 self.area = area;
@@ -786,7 +786,11 @@ impl Island {
                 }
             }
             Event::Proxy(p) => self.model.redraw |= self.model.set_proxy(p),
-            Event::Fullscreen(on) => self.model.set_hidden(on),
+            Event::Fullscreen(on) => {
+                self.model.set_hidden(on);
+                // Полноэкранная программа могла встать поверх полоски.
+                self.raise();
+            }
             Event::Update(u) => self.set_update(u),
             Event::ShotDone => self.shooting = false,
             Event::Icons(icons) => self.model.set_icons(icons),
