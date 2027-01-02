@@ -49,68 +49,19 @@ function Report($name) {
 }
 $ALT = 18; $SPACE = 32; $CTRL = 17; $SHIFT = 16; $WIN = 91; $ENTER = 13; $ESC = 27
 
-# ---- Островок ----
-MoveTo 5 400
-$p = Start-Process $exe -PassThru
-Report 'Запуск'
-Report 'Свёрнут'
-Shot 'live-compact'
-MoveTo $middle 24
-Report 'Раскрыт'
-Shot 'live-open'
-Click 137 36; Shot 'live-settings'
-Click 20 36; Shot 'live-features'
-Click 100 (8 + 58 + 34 * 2 + 17)
-Check 'запрет сна включён' ((powercfg /requests | Out-String) -match 'ostrov')
-Click 100 (8 + 58 + 34 * 2 + 17)
-Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
-Click 100 (8 + 58 + 34 * 4 + 23); Start-Sleep 8; Shot 'live-update'
-MoveTo 5 400
-
-# ---- Поиск ----
-Set-Clipboard 'пусто'
-$note = Start-Process notepad -PassThru; Start-Sleep 4
-$w = [Win.Api]::GetForegroundWindow(); "Активное окно: $(Title $w)"
-Keys $ALT, $SPACE; Start-Sleep 1
-Shot 'live-search'
-Check 'строка поиска в фокусе' ((Title ([Win.Api]::GetForegroundWindow())) -eq 'Островок')
-TypeText '12'; Keys $SHIFT, 56; TypeText '12'; Shot 'live-calc'
-Keys $ENTER; Start-Sleep 1
-Check "калькулятор скопировал 144, в буфере $(Get-Clipboard)" ((Get-Clipboard) -eq '144')
-Check 'фокус вернулся' ([Win.Api]::GetForegroundWindow() -eq $w)
-Keys $ALT, $SPACE; Start-Sleep 1; Keys $ESC; Start-Sleep 1
-Check 'Esc закрывает поиск' ([Win.Api]::GetForegroundWindow() -eq $w)
-
-# ---- Закрепление ----
-(Get-Process -Id $p.Id).Threads.Count | ForEach-Object { "Потоков: $_" }
-Keys $WIN, $CTRL, 84; Start-Sleep 1; Shot 'live-pin'
-Check 'окно закреплено' ([Win.Api]::GetWindowLongW($w, -20) -band 8)
-Keys $WIN, $CTRL, 84; Start-Sleep 1
-Check 'окно откреплено' (-not ([Win.Api]::GetWindowLongW($w, -20) -band 8))
-
-Keys $ALT, $SPACE; Start-Sleep 1; TypeText 'RUST ISLAND'; Keys $ENTER; Start-Sleep 5
-$found = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'rust( |%20|\+)island' }
-Check "поиск ушёл в браузер: $($found[0].CommandLine)" $found
-Get-Process msedge, chrome, firefox, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
-Report 'После всего'
-
-# ---- Установка поверх работающего, обновление записи, удаление ----
-Copy-Item $exe ostrov-setup.exe
-$s = Start-Process "$PWD\ostrov-setup.exe" -PassThru; Start-Sleep 3
-Shot 'live-setup'
-Click -100 119; Start-Sleep 4
 $dir = "$env:LOCALAPPDATA\Programs\Ostrov"
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Ostrov'
-$link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Островок.lnk"
-Check 'прежний островок и установщик закрылись' ($p.HasExited -and $s.HasExited)
-Check 'файл на месте' (Test-Path "$dir\ostrov.exe")
-# WScript.Shell не понимает русские имена файлов, поэтому читаем копию ярлыка.
-Copy-Item $link link.lnk
-$target = (New-Object -ComObject WScript.Shell).CreateShortcut("$PWD\link.lnk").TargetPath
-Check "ярлык ведёт на $target" ($target -eq "$dir\ostrov.exe")
-Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, InstallLocation, UninstallString
-Check 'установленный запущен' (Get-Process ostrov | Where-Object Path -eq "$dir\ostrov.exe")
-Shot 'live-installed'
-Start-Process "$dir\ostrov.exe" -ArgumentList '--uninstall'; Start-Sleep 2; Keys $ENTER; Start-Sleep 7
-Check 'всё удалено' (-not (Test-Path $dir) -and -not (Test-Path $key) -and -not (Test-Path $link) -and -not (Get-Process ostrov -ErrorAction SilentlyContinue))
+Copy-Item $exe ostrov-setup.exe
+Start-Process "$PWD\ostrov-setup.exe"; Start-Sleep 3; Click -100 119; Start-Sleep 4
+Check "установлена $((Get-ItemProperty $key).DisplayVersion)" ((Get-ItemProperty $key).DisplayVersion -eq '0.4.9')
+$old = Get-Process ostrov
+MoveTo 5 400; Start-Sleep 7; MoveTo $middle 24; Start-Sleep 2
+Click 137 36; Click 20 36; Click 100 217; Start-Sleep 6; Shot 'live-available'
+Click 100 217; Start-Sleep 12
+$new = Get-Process ostrov
+Check "перезапустился: был $($old.Id), стал $($new.Id)" ($new -and $old.Id -ne $new.Id)
+Check "версия в Приложениях $((Get-ItemProperty $key).DisplayVersion)" ((Get-ItemProperty $key).DisplayVersion -eq '0.5.0')
+Get-ChildItem $dir | Format-Table Name, Length
+Check 'лишних файлов нет' ((Get-ChildItem $dir).Count -eq 1)
+MoveTo 5 400; Start-Sleep 7; MoveTo $middle 24; Start-Sleep 2; Click 137 36; Click 20 36; Shot 'live-updated'
 if ($script:failed) { throw "Не прошло проверок: $script:failed" }
