@@ -50,6 +50,7 @@ pub enum Event {
     Icons(Icons),
     /// В окне выбора указали файл для полоски ярлыков.
     Picked(Option<String>),
+    ShotDone,
     /// Новая версия уже на месте, осталось перезапуститься.
     Restart(std::path::PathBuf),
 }
@@ -237,6 +238,7 @@ fn is_fullscreen(own: HWND) -> bool {
             "XamlExplorerHostIslandWindow",
             "MultitaskingViewFrame",
             "ForegroundStaging",
+            "OstrovShot",
         ];
         if SHELL.contains(&class.as_str()) {
             return false;

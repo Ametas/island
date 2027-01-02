@@ -98,8 +98,9 @@ struct Fonts {
     /// Значки из системного шрифта Windows: обычные и крупные.
     symbol: IDWriteTextFormat,
     symbol_big: IDWriteTextFormat,
-    /// Надписи на кнопках.
+    /// Надписи на кнопках и сочетания клавиш.
     label: IDWriteTextFormat,
+    key: IDWriteTextFormat,
     /// Проценты, прижатые вправо.
     percent: IDWriteTextFormat,
 }
@@ -187,6 +188,7 @@ impl Renderer {
                 symbol: make(SYMBOLS, 15.0, normal, true, false)?,
                 symbol_big: make(SYMBOLS, 18.0, normal, true, false)?,
                 label: font(13.0, semi, true, false)?,
+                key: font(11.5, semi, true, false)?,
                 percent: font(13.0, semi, false, false)?,
             };
             fonts.percent.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
@@ -636,29 +638,26 @@ impl Painter<'_> {
             self.rounded(rect(l + 12.0, y, HOVER_W - 24.0, TOGGLE_H), 10.0, rgba(1.0, 1.0, 1.0, 0.06));
         }
         let color = if active { WHITE } else { DIM };
-        self.text(name, &self.r.fonts.small, rect(l + 24.0, y, 232.0, TOGGLE_H), color);
+        self.text(name, &self.r.fonts.small, rect(l + 24.0, y, 240.0, TOGGLE_H), color);
         self.toggle(on, l + HOVER_W - 24.0 - 36.0, y + TOGGLE_H / 2.0);
     }
 
     unsafe fn features(&self, m: &Model, l: f32) {
         for (row, i) in FEATURE_ROWS.into_iter().enumerate() {
-            let name = FEATURES[i];
-            let key = match i {
-                TERMINAL => Some(crate::tools::TERMINAL_KEY),
-                SHOT => Some(crate::tools::SHOT_KEY),
-                SEARCH | PIN => Some(i),
-                _ => None,
-            };
-            let busy = key.is_some_and(|k| m.busy[k]) && m.feature(i);
-            let name = match (busy, i) {
-                (true, SEARCH) => "Alt + Пробел занят, закрой PowerToys",
-                (true, SHOT) => "Ctrl + PrtSc занят, закрой ShareX",
-                (true, TERMINAL) => "Alt + ~ занят, закрой PowerToys",
-                (true, _) => "Win + Ctrl + T не работает",
-                _ => name,
-            };
             let y = TOP + FEATURES_Y + TOGGLE_H * row as f32;
-            self.row(m, Hit::Feature(i), name, !busy, m.feature_toggles[i].x, l, y);
+            self.row(m, Hit::Feature(i), FEATURES[i], true, m.feature_toggles[i].x, l, y);
+            let Some(k) = key_of(i) else { continue };
+            let (x, w) = KEY_BOX;
+            let r = rect(l + x, y + 5.0, w, TOGGLE_H - 10.0);
+            let (text, color) = if m.recording == Some(k) {
+                ("Нажми сочетание".to_string(), LIGHT_BLUE)
+            } else if m.busy[k] && m.feature(i) {
+                (m.keys[k].name(), ORANGE)
+            } else {
+                (m.keys[k].name(), rgba(1.0, 1.0, 1.0, if m.feature(i) { 0.85 } else { 0.4 }))
+            };
+            self.rounded(r, 8.0, rgba(1.0, 1.0, 1.0, if m.hit == Some(Hit::Key(k)) { 0.18 } else { 0.09 }));
+            self.text(&text, &self.r.fonts.key, r, color);
         }
         let y = TOP + VERSION_Y;
         let (status, button, main) = match &m.update {
@@ -1194,7 +1193,7 @@ mod tests {
         };
         add("y-dock", &|m| { docked(m); m.hit = Some(Hit::Dock(1)); m.tick(1.0) }, None);
         add("z-dock-mid", &docked, Some(9));
-        add("p-features-mid", &|m| { features(m); m.busy = [true, false, false, false] }, Some(8));
+        add("p-features-mid", &|m| { features(m); m.busy = [true, false, false, false]; m.recording = Some(1) }, Some(8));
         add("q-search-empty", &|m| m.set_search(true, 0.0), None);
         add("r-search-calc", &|m| { m.set_search(true, 0.0); m.insert("1299*12-10%", 0.0) }, None);
         add("s-search-url", &|m| { m.set_search(true, 0.0); m.insert("github.com/Ametas", 0.0) }, None);

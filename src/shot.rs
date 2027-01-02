@@ -1,7 +1,8 @@
 //! Скриншот области с рисованием. Это отдельный короткий процесс: снимок экрана весит десятки
 //! мегабайт, и жить они должны, только пока человек выделяет и рисует. На диск ничего не пишем.
 
-use std::cell::RefCell;
+use crate::anim::Spring;
+use std::{cell::RefCell, time::Instant};
 use windows::{
     core::*,
     Win32::{
@@ -754,6 +755,8 @@ impl Shot {
     }
 
     unsafe fn up(&mut self, x: i32, y: i32) {
+        // Последнее движение могло прийти вместе с отпусканием кнопки.
+        self.moved(x, y);
         let _ = ReleaseCapture();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
@@ -864,7 +867,7 @@ impl Shot {
             Area { l: p.r, t: p.t, b: p.b, ..d },
         ] {
             if !a.is_empty() {
-                let blend = BLENDFUNCTION { SourceConstantAlpha: 120, ..Default::default() };
+                let blend = BLENDFUNCTION { SourceConstantAlpha: SHADE, ..Default::default() };
                 let _ = AlphaBlend(f.dc, a.l, a.t, a.w(), a.h(), self.black(), 0, 0, 1, 1, blend);
             }
         }
@@ -985,21 +988,112 @@ impl Shot {
     }
 }
 
+/// Затемнение между пилюлей и всем экраном: чёрное полупрозрачное окно, которое растёт и тает.
+/// Смешивает его видеокарта, поэтому плавно и на больших экранах.
+struct Flow {
+    hwnd: HWND,
+    pill: Area,
+    full: Area,
+    /// 0 — пилюля, 1 — весь экран.
+    t: Spring,
+}
+
+extern "system" fn flow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Непрозрачность затемнения.
+const SHADE: u8 = 120;
+
+impl Flow {
+    unsafe fn new(pill: Area, full: Area) -> Result<Self> {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(flow_proc),
+            hInstance: instance.into(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: w!("OstrovFlow"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(ex, class.lpszClassName, None, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
+        Ok(Self { hwnd, pill, full, t: Spring::new(0.0, 0.42, 0.9, 0.004) })
+    }
+
+    unsafe fn place(&self) {
+        let t = self.t.x.clamp(0.0, 1.0);
+        let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+        let (p, f) = (self.pill, self.full);
+        let a = Area { l: mix(p.l, f.l), t: mix(p.t, f.t), r: mix(p.r, f.r), b: mix(p.b, f.b) };
+        // У пилюли скруглены края, у полного экрана скругления нет.
+        let round = mix(p.h(), 0).max(0) + (160.0 * t * (1.0 - t)) as i32;
+        let region = CreateRoundRectRgn(0, 0, a.w() + 1, a.h() + 1, round, round);
+        SetWindowRgn(self.hwnd, Some(region), false);
+        // Чернота тает раньше, чем окно доросло: экран видно почти сразу.
+        let fade = (t * 1.5).min(1.0);
+        let alpha = 255.0 + (SHADE as f32 - 255.0) * fade;
+        let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA);
+        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), a.l, a.t, a.w(), a.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    /// Ведёт затемнение к `target`. Прерывается, как только `stop` вернёт `true`.
+    unsafe fn run(&mut self, target: f32, mut stop: impl FnMut() -> bool) {
+        self.t.target = target;
+        let mut last = Instant::now();
+        loop {
+            self.place();
+            let _ = DwmFlush();
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            self.t.step(last.elapsed().as_secs_f32().clamp(0.002, 0.04));
+            last = Instant::now();
+            if self.t.settled() || stop() {
+                self.t.snap();
+                return self.place();
+            }
+        }
+    }
+
+    unsafe fn hide(&self) {
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+    }
+}
+
+fn parse_area(s: &str) -> Option<Area> {
+    let n: Vec<i32> = s.split(',').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let [l, t, r, b] = n[..] else { return None };
+    Some(Area { l, t, r, b }).filter(|a| !a.is_empty())
+}
+
+fn animations_enabled() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), flags);
+    }
+    on.as_bool()
+}
+
 /// `true` — процесс запускали ради скриншота.
 pub fn child(args: &[String]) -> bool {
-    if args != ["--shot"] {
-        return false;
-    }
+    let pill = match args {
+        [a] if a == "--shot" => None,
+        [a, pill] if a == "--shot" => parse_area(pill),
+        _ => return false,
+    };
     unsafe {
         let _mutex = CreateMutexW(None, false, w!("Local\\OstrovShot"));
         if GetLastError() != ERROR_ALREADY_EXISTS {
-            let _ = run();
+            let _ = run(pill);
         }
     }
     true
 }
 
-unsafe fn run() -> Result<()> {
+unsafe fn run(pill: Option<Area>) -> Result<()> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let m = |i| GetSystemMetrics(i);
     let origin = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN));
@@ -1051,15 +1145,40 @@ unsafe fn run() -> Result<()> {
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
     shot.hover_at(p.x - origin.0, p.y - origin.1);
+    let full = Area { l: origin.0, t: origin.1, r: origin.0 + w, b: origin.1 + h };
+    let mut flow = pill.filter(|_| animations_enabled()).and_then(|p| Flow::new(p, full).ok());
+    // Пока затемнение растёт, под ним неподвижный снимок: окна и видео уже замерли.
+    BitBlt(shot.frame.dc, 0, 0, w, h, Some(shot.screen.dc), 0, 0, SRCCOPY)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
+    shot.show(&all);
+    if let Some(flow) = &mut flow {
+        flow.place();
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        // Кто торопится, может выделять сразу.
+        flow.run(1.0, || EVENTS.with_borrow(|q| q.iter().any(|e| matches!(e, Ev::Down(..) | Ev::Key(_)))));
+    }
     shot.paint()?;
-    for alpha in [70, 140, 200, 255] {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        let _ = DwmFlush();
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    if let Some(flow) = &flow {
+        flow.hide();
     }
     shot.set_cursor(0, 0);
+    let result = work(&mut shot);
+    if let Some(flow) = &mut flow {
+        // Обратный путь: снимок убираем, затемнение стекает в островок.
+        flow.place();
+        // Прозрачное, а не скрытое: смена активного окна посреди анимации её подтормозила бы.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        flow.t = Spring::new(1.0, 0.34, 0.95, 0.004);
+        flow.run(0.0, || false);
+    }
+    result
+}
 
+/// Выделение и рисование до копирования или отмены.
+unsafe fn work(shot: &mut Shot) -> Result<()> {
+    let all = shot.all;
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         DispatchMessageW(&msg);
@@ -1186,6 +1305,14 @@ mod tests {
             assert_eq!(data.len(), 40 + 604 * 100);
             let last_row = &data[40..];
             assert_eq!(last_row[..3], [50, 90, 40], "первая строка в файле — нижняя");
+        }
+    }
+
+    #[test]
+    fn parses_pill() {
+        assert_eq!(parse_area("-10,8,90,40"), Some(Area { l: -10, t: 8, r: 90, b: 40 }));
+        for bad in ["", "1,2,3", "1,2,3,x", "5,5,5,9"] {
+            assert_eq!(parse_area(bad), None, "{bad}");
         }
     }
 

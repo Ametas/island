@@ -63,12 +63,21 @@ Report 'Раскрыт'
 Shot 'live-open'
 Click 137 36; Shot 'live-settings'
 Click 20 36; Shot 'live-features'
-Click 100 (8 + 58 + 34 * 5 + 17)
+Click 100 (8 + 58 + 34 * 6 + 17)
 Check 'запрет сна включён' ((powercfg /requests | Out-String) -match 'ostrov')
-Click 100 (8 + 58 + 34 * 5 + 17)
+Click 100 (8 + 58 + 34 * 6 + 17)
 Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
-Click 100 (8 + 58 + 34 * 7 + 23); Start-Sleep 8; Shot 'live-update'
+Click 100 (8 + 58 + 34 * 8 + 23); Start-Sleep 8; Shot 'live-update'
 MoveTo 5 400
+
+# ---- Своё сочетание ----
+MoveTo 5 400; Start-Sleep 2; MoveTo $middle 24; Start-Sleep 2
+Click 137 36; Click 20 36
+Click 20 (8 + 58 + 34 * 3 + 17); Shot 'live-recording'
+Keys $CTRL, $SHIFT, 81; Start-Sleep 1; Shot 'live-recorded'
+$packed = (Get-ItemProperty HKCU:\Software\Ostrov).Key3
+Check "записано Ctrl + Shift + Q: $packed" ($packed -eq 0x60051)
+MoveTo 5 400; Start-Sleep 2
 
 # ---- Полоска ярлыков ----
 # С прокси раскрытый островок высотой 74 + 218 + 26 + 15 * 3, под ним просвет 8 и полоска 52.
@@ -110,7 +119,10 @@ function Drag($x1, $y1, $x2, $y2) {
 }
 Set-Clipboard 'пусто'
 MoveTo 300 300
-Keys $CTRL, 44; Start-Sleep 2
+# Кадры перетекания
+Keys $CTRL, $SHIFT, 81
+foreach ($i in 1..5) { Whole "shot-flow-$i"; Start-Sleep -Milliseconds 15 }
+Start-Sleep 2
 $shot = Get-Process ostrov | Where-Object Id -ne $p.Id
 Check 'скриншотер запустился' $shot
 "Скриншотер: private {0:N1} МБ на экране {1}x{2}" -f ($shot.PrivateMemorySize64/1MB), ([Win.Api]::GetSystemMetrics(0)), ([Win.Api]::GetSystemMetrics(1))
@@ -121,7 +133,7 @@ Keys 51; Drag 400 500 520 400
 Keys 52; Drag 560 300 660 380
 Keys 53; Drag 240 420 340 500
 Whole 'shot-drawn'
-Keys $ENTER; Start-Sleep 1
+Keys $ENTER; Start-Sleep 2
 Check 'скриншотер закрылся' $shot.HasExited
 $image = [System.Windows.Forms.Clipboard]::GetImage()
 Check "в буфере картинка $($image.Width)x$($image.Height)" ($image.Width -eq 500 -and $image.Height -eq 300)
@@ -131,7 +143,11 @@ if ($image) {
   Check "рамка на месте, цвет $c" ($c.R -gt 200 -and $c.G -lt 100)
 }
 Set-Clipboard 'пусто'
-Keys $CTRL, 44; Start-Sleep 2; Keys $ESC; Start-Sleep 1
+foreach ($snip in @(44), @($WIN, $SHIFT, 83)) {
+  Keys $snip; Start-Sleep 2
+  Check "вместо Ножниц сработал островок ($snip)" ((Get-Process ostrov).Count -eq 2 -and -not (Get-Process SnippingTool, ScreenClippingHost -ErrorAction SilentlyContinue))
+  Keys $ESC; Start-Sleep 2
+}
 Check 'Esc отменяет и не трогает буфер' ((Get-Clipboard) -eq 'пусто' -and (Get-Process ostrov).Count -eq 1)
 MoveTo 5 400
 

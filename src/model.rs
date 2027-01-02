@@ -4,6 +4,7 @@ use crate::{
     anim::Spring,
     client::App,
     dock::Icons,
+    keys::{Combo, DEFAULTS},
     metrics::{self, Metrics},
     proxy::{Country, Delay, Proxy},
     search::{Act, Key, Search},
@@ -136,17 +137,26 @@ const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
 
 /// Функции на второй вкладке настроек.
 /// Номер функции — это её бит в сохранённых настройках, поэтому новые добавляем в конец.
-pub const FEATURES: [&str; 7] = [
-    "Поиск: Alt + Пробел",
-    "Закрепить окно: Win + Ctrl + T",
+pub const FEATURES: [&str; 8] = [
+    "Поиск",
+    "Закрепить окно",
     "Не давать компьютеру уснуть",
     "Проверять обновления",
-    "Терминал: Alt + ~",
+    "Терминал",
     "Полоска ярлыков",
-    "Скриншот: Ctrl + PrtSc",
+    "Скриншот",
+    "PrtSc и Win + Shift + S вместо «Ножниц»",
 ];
 /// Порядок на экране.
-pub const FEATURE_ROWS: [usize; 7] = [SEARCH, SHOT, PIN, TERMINAL, DOCK, AWAKE, UPDATES];
+pub const FEATURE_ROWS: [usize; 8] = [SEARCH, PIN, TERMINAL, SHOT, SNIPPING, DOCK, AWAKE, UPDATES];
+/// Функция → номер её сочетания клавиш.
+pub fn key_of(feature: usize) -> Option<usize> {
+    KEY_FEATURES.iter().position(|f| *f == feature)
+}
+/// Номер сочетания → функция.
+pub const KEY_FEATURES: [usize; 4] = [SEARCH, PIN, TERMINAL, SHOT];
+/// Поле с сочетанием: левый край и ширина.
+pub const KEY_BOX: (f32, f32) = (128.0, 134.0);
 pub const SEARCH: usize = 0;
 pub const PIN: usize = 1;
 pub const AWAKE: usize = 2;
@@ -154,7 +164,8 @@ pub const UPDATES: usize = 3;
 pub const TERMINAL: usize = 4;
 pub const DOCK: usize = 5;
 pub const SHOT: usize = 6;
-pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK | 1 << SHOT;
+pub const SNIPPING: usize = 7;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK | 1 << SHOT | 1 << SNIPPING;
 pub const FEATURES_Y: f32 = 58.0;
 pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
 pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
@@ -195,6 +206,8 @@ pub enum Hit {
     Chat,
     Tab(u8),
     Feature(usize),
+    /// Поле с сочетанием клавиш.
+    Key(usize),
     Version,
     Item(usize),
     Dock(usize),
@@ -257,9 +270,12 @@ pub struct Model {
     pub page: Spring,
     pub hit: Option<Hit>,
     features: u32,
-    pub feature_toggles: [Spring; 7],
+    pub feature_toggles: [Spring; 8],
     /// Горячие клавиши, которые занял кто-то другой.
     pub busy: [bool; 4],
+    pub keys: [Combo; 4],
+    /// Какое сочетание сейчас записываем.
+    pub recording: Option<usize>,
     pub update: Update,
     /// Пути ярлыков и их иконки. Номер растёт с каждой заменой иконок.
     pub dock: Vec<String>,
@@ -325,8 +341,10 @@ impl Model {
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
             features: 0,
-            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 7],
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 8],
             busy: [false; 4],
+            keys: DEFAULTS,
+            recording: None,
             update: Update::Idle,
             dock: Vec::new(),
             icons: Icons::default(),
@@ -390,6 +408,29 @@ impl Model {
 
     pub fn feature(&self, i: usize) -> bool {
         self.features & 1 << i != 0
+    }
+
+    /// Записывает нажатое сочетание. `Err` — чем оно не подошло.
+    pub fn record(&mut self, combo: Combo) -> Result<bool, String> {
+        const ESCAPE: u16 = 0x1B;
+        let Some(i) = self.recording.take() else { return Ok(false) };
+        self.redraw = true;
+        if combo == (Combo { mods: 0, key: ESCAPE }) || combo == self.keys[i] {
+            return Ok(false);
+        }
+        if !combo.is_allowed() {
+            return Err(format!("«{}» нужно самой Windows или для набора текста", combo.name()));
+        }
+        if let Some(n) = self.keys.iter().position(|k| *k == combo) {
+            return Err(format!("«{}» уже занято: {}", combo.name(), FEATURES[KEY_FEATURES[n]].to_lowercase()));
+        }
+        self.keys[i] = combo;
+        Ok(true)
+    }
+
+    /// Пилюля в координатах холста: левый край, верх, ширина, высота.
+    pub fn pill(&self) -> (f32, f32, f32, f32) {
+        ((CANVAS_W - self.w.x) / 2.0, TOP + self.y.x, self.w.x, self.h.x)
     }
 
     pub fn set_icons(&mut self, icons: Icons) {
@@ -596,7 +637,8 @@ impl Model {
             if self.settings == 2 {
                 let row = (y - FEATURES_Y) / TOGGLE_H;
                 if let (true, Some(i)) = (row >= 0.0, FEATURE_ROWS.get(row as usize)) {
-                    return Some(Hit::Feature(*i));
+                    let on_key = (KEY_BOX.0..KEY_BOX.0 + KEY_BOX.1).contains(&x);
+                    return Some(key_of(*i).filter(|_| on_key).map_or(Hit::Feature(*i), Hit::Key));
                 }
                 return (y > VERSION_Y && x > HOVER_W - VERSION_BUTTON.0 - 24.0).then_some(Hit::Version);
             }
@@ -749,6 +791,9 @@ impl Model {
             return action;
         }
         if self.view() == View::Hover {
+            // Любой щелчок прекращает запись сочетания.
+            let recording = self.recording.take();
+            self.redraw = true;
             let hit = self.hit_test(x, y)?;
             match hit {
                 Hit::Gear => self.settings = 1,
@@ -756,6 +801,7 @@ impl Model {
                 Hit::Tab(i) => self.settings = i,
                 Hit::Toggle(i) => self.enabled ^= 1 << i,
                 Hit::Feature(i) => self.features ^= 1 << i,
+                Hit::Key(i) => self.recording = Some(i).filter(|_| recording != Some(i)),
                 Hit::Chat => return Some(Action::OpenTelegram),
                 Hit::DockAdd => return Some(Action::AddShortcut),
                 Hit::Dock(i) => {
@@ -836,6 +882,9 @@ impl Model {
     }
 
     fn retarget(&mut self) {
+        if self.view() != View::Hover || self.settings != 2 {
+            self.recording = None;
+        }
         let unread = self.unread > 0;
         let preview = self.view() == View::Hover && self.settings > 0;
         let shown = [
@@ -1120,7 +1169,7 @@ mod tests {
         m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
         m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
-        let y = TOP + FEATURES_Y + TOGGLE_H * 5.5;
+        let y = TOP + FEATURES_Y + TOGGLE_H * 6.5;
         assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
         assert!(m.feature(AWAKE) && m.feature(SEARCH));
 
@@ -1130,6 +1179,39 @@ mod tests {
         assert_eq!(m.click(version.0, version.1, 1.0), None);
         m.update = Update::Available("9.0.0".into());
         assert_eq!(m.click(version.0, version.1, 1.0), Some(Action::InstallUpdate("9.0.0".into())));
+    }
+
+    #[test]
+    fn recording_keys() {
+        use crate::keys::{ALT, CTRL};
+        let left = (CANVAS_W - HOVER_W) / 2.0;
+        let mut m = Model::new(clock("10:00"));
+        m.set_features(DEFAULT_FEATURES);
+        m.set_pointer(true, 0.0);
+        m.tick(1.0);
+        m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
+        m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
+        let field = |row: f32| (left + KEY_BOX.0 + 20.0, TOP + FEATURES_Y + TOGGLE_H * (row + 0.5));
+        let (x, y) = field(3.0);
+        m.click(x, y, 1.0);
+        assert_eq!(m.recording, Some(3), "четвёртая строка — скриншот");
+        let combo = Combo { mods: ALT | CTRL, key: b'Q' as u16 };
+        assert_eq!(m.record(combo), Ok(true));
+        assert_eq!((m.keys[3], m.recording), (combo, None));
+        m.click(x, y, 1.0);
+        assert!(m.record(DEFAULTS[0]).unwrap_err().contains("поиск"));
+        m.click(x, y, 1.0);
+        assert!(m.record(Combo { mods: 0, key: b'Q' as u16 }).is_err());
+        m.click(x, y, 1.0);
+        assert_eq!(m.record(Combo { mods: 0, key: 0x1B }), Ok(false));
+        assert_eq!(m.keys[3], combo);
+        // Строка без сочетания переключается в любом месте.
+        let (x, y) = field(5.0);
+        assert_eq!(m.click(x, y, 1.0), Some(Action::SaveFeatures));
+        let (x, y) = field(0.0);
+        m.click(x, y, 1.0);
+        m.set_pointer(false, 2.0);
+        assert_eq!(m.recording, None, "островок свернулся — запись прекращена");
     }
 
     #[test]

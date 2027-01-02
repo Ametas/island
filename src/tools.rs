@@ -1,6 +1,10 @@
 //! Мелкие инструменты: горячие клавиши, закрепление окон, запрет сна, буфер обмена, браузер.
 
-use crate::{client::launch, hook::Hook};
+use crate::{
+    client::launch,
+    hook::Hook,
+    keys::{Combo, SNIPPING, WIN},
+};
 use std::{os::windows::process::CommandExt, process::Command};
 use windows::{
     core::*,
@@ -19,49 +23,75 @@ pub const SHOT_KEY: usize = 3;
 
 #[derive(Default)]
 pub struct Hotkeys {
-    have: [bool; 4],
-    /// Запасной путь для Win + Ctrl + T, если обычная регистрация не удалась.
-    hook: Option<Hook>,
+    have: [Option<Combo>; 4],
+    /// PrtSc зарегистрирован и обычным способом.
+    print: bool,
+    hook: Hook,
 }
 
 impl Hotkeys {
-    /// Приводит регистрацию к желаемой. Возвращает клавиши, которые заняты другой программой.
-    pub fn sync(&mut self, hwnd: HWND, want: [bool; 4]) -> [bool; 4] {
-        let keys = [
-            (MOD_ALT, VK_SPACE),
-            (MOD_WIN | MOD_CONTROL, VK_T),
-            (MOD_ALT, VK_OEM_3),
-            (MOD_CONTROL, VK_SNAPSHOT),
-        ];
+    /// Приводит регистрацию к желаемой. `snipping` — забрать и сочетания «Ножниц», `recording` —
+    /// идёт запись нового сочетания. Возвращает клавиши, которые заняты другой программой.
+    pub fn sync(&mut self, hwnd: HWND, want: [Option<Combo>; 4], snipping: bool, recording: bool) -> [bool; 4] {
+        let want = if recording { [None; 4] } else { want };
         let mut busy = [false; 4];
-        for (i, (mods, key)) in keys.into_iter().enumerate() {
-            unsafe {
-                let hooked = i == PIN_KEY && self.hook.is_some();
-                if want[i] && !self.have[i] && !hooked {
-                    self.have[i] = RegisterHotKey(Some(hwnd), i as i32, mods | MOD_NOREPEAT, key.0 as u32).is_ok();
-                    if !self.have[i] && i == PIN_KEY {
-                        self.hook = Hook::new(hwnd, PIN_KEY);
-                    }
-                    busy[i] = !self.have[i] && !(i == PIN_KEY && self.hook.is_some());
-                } else if !want[i] && hooked {
-                    self.hook = None;
-                } else if !want[i] && self.have[i] {
+        let mut hooked = Vec::new();
+        // Сначала отпускаем лишнее: сочетания могли поменяться местами.
+        for (i, have) in self.have.iter_mut().enumerate() {
+            if have.is_some() && *have != want[i] {
+                unsafe {
                     let _ = UnregisterHotKey(Some(hwnd), i as i32);
-                    self.have[i] = false;
                 }
+                *have = None;
             }
+        }
+        for (i, combo) in want.into_iter().enumerate() {
+            let Some(c) = combo.filter(|_| self.have[i].is_none()) else { continue };
+            let mods = HOT_KEY_MODIFIERS(c.mods as u32) | MOD_NOREPEAT;
+            if unsafe { RegisterHotKey(Some(hwnd), i as i32, mods, c.key as u32).is_ok() } {
+                self.have[i] = Some(c);
+            } else if c.mods & WIN != 0 {
+                // Сочетания с Win обычно держит сама Windows, их перехватываем раньше неё.
+                hooked.push((c, i));
+            } else {
+                busy[i] = true;
+            }
+        }
+        if snipping && !recording {
+            hooked.extend(SNIPPING.map(|c| (c, SHOT_KEY)));
+        }
+        // Перехват не видит нажатий, пока впереди окно администратора, а обычная горячая клавиша
+        // видит. Поэтому PrtSc берём обоими способами: сработает кто-то один.
+        const PRINT_ID: i32 = 4;
+        unsafe {
+            if snipping && !recording && !self.print {
+                let key = SNIPPING[0].key as u32;
+                self.print = RegisterHotKey(Some(hwnd), PRINT_ID, MOD_NOREPEAT, key).is_ok();
+            } else if self.print && !(snipping && !recording) {
+                let _ = UnregisterHotKey(Some(hwnd), PRINT_ID);
+                self.print = false;
+            }
+        }
+        if !self.hook.set(hwnd, &hooked, recording) {
+            hooked.iter().for_each(|(_, i)| busy[*i] = true);
         }
         busy
     }
 }
 
-/// Скриншот делает отдельный процесс, см. `shot`.
-pub fn screenshot() {
-    if let Ok(exe) = std::env::current_exe() {
-        unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-        }
-        let _ = Command::new(exe).arg("--shot").spawn();
+/// Скриншот делает отдельный процесс, см. `shot`. `from` — место островка на экране, из него
+/// вырастет затемнение. Возвращается, когда человек закончил.
+pub fn screenshot(hwnd: isize, from: RECT) {
+    let hwnd = HWND(hwnd as _);
+    let Ok(exe) = std::env::current_exe() else { return };
+    unsafe {
+        // Островок превращается в само затемнение, на снимке ему не место.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = DwmFlush();
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let from = format!("{},{},{},{}", from.left, from.top, from.right, from.bottom);
+        let _ = Command::new(exe).args(["--shot", &from]).status();
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
     }
 }
 

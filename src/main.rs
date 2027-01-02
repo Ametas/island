@@ -10,6 +10,7 @@ mod client;
 mod dock;
 mod hook;
 mod install;
+mod keys;
 mod metrics;
 mod model;
 mod proxy;
@@ -72,6 +73,8 @@ enum Input {
     Hotkey(usize),
     /// Окно потеряло фокус.
     Blur,
+    /// Сочетание, нажатое при записи.
+    Recorded(u32),
     /// На островок перетащили файлы (HDROP).
     Drop(usize),
 }
@@ -111,6 +114,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         // Отпущенный Alt иначе уводит фокус в несуществующее меню окна и съедает следующую букву.
         WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_KEYMENU as usize => {}
         WM_DROPFILES => push(Input::Drop(wp.0)),
+        hook::WM_RECORDED => push(Input::Recorded(wp.0 as u32)),
         WM_HOTKEY => push(Input::Hotkey(wp.0)),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Input::Blur),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -312,6 +316,10 @@ struct Island {
     area: RECT,
     animations: bool,
     hotkeys: tools::Hotkeys,
+    /// Идёт запись сочетания: обычные горячие клавиши на это время отпущены.
+    recording: bool,
+    /// Скриншотер уже открыт.
+    shooting: bool,
     start: Instant,
     /// Окно, которому вернём фокус после поиска.
     previous: HWND,
@@ -338,6 +346,9 @@ impl Island {
             let known = setting("KnownFeatures", 0b1111);
             let saved = setting("Features", model::DEFAULT_FEATURES);
             model.set_features(saved | model::DEFAULT_FEATURES & !known);
+            for (i, key) in model.keys.iter_mut().enumerate() {
+                *key = keys::Combo::unpack(setting(&format!("Key{i}"), key.pack()));
+            }
             model.dock = dock::load();
             DragAcceptFiles(hwnd, true);
         } else {
@@ -352,6 +363,8 @@ impl Island {
             area,
             animations: animations_enabled(),
             hotkeys: Default::default(),
+            recording: false,
+            shooting: false,
             start: Instant::now(),
             previous: HWND::default(),
             surrogate: None,
@@ -416,18 +429,53 @@ impl Island {
 
     /// Занятую клавишу пробуем снова раз в минуту: вдруг PowerToys закрыли.
     fn sync_hotkeys(&mut self) {
-        let want = [model::SEARCH, model::PIN, model::TERMINAL, model::SHOT].map(|f| self.model.feature(f));
-        let busy = self.hotkeys.sync(self.hwnd, want);
+        let model = &self.model;
+        let mut want = [None; 4];
+        for (i, feature) in model::KEY_FEATURES.into_iter().enumerate() {
+            want[i] = Some(model.keys[i]).filter(|_| model.feature(feature));
+        }
+        let snipping = model.feature(model::SHOT) && model.feature(model::SNIPPING);
+        let busy = self.hotkeys.sync(self.hwnd, want, snipping, self.recording);
         if busy != self.model.busy {
             let new = (0..4).find(|&i| busy[i] && !self.model.busy[i]);
             self.model.busy = busy;
             self.model.redraw = true;
             if let Some(i) = new {
-                let key = ["Alt + Пробел", "Win + Ctrl + T", "Alt + ~", "Ctrl + PrtSc"][i];
-                let body = "Её держит другая программа, например PowerToys или ShareX";
-                self.notify(Note::own(Icon::Warning, &format!("Клавиша {key} занята"), body, Action::None));
+                let key = self.model.keys[i].name();
+                let body = "Её держит другая программа. Закрой её или выбери в настройках другую";
+                self.notify(Note::own(Icon::Warning, &format!("{key}: занято"), body, Action::None));
             }
         }
+    }
+
+    fn recorded(&mut self, combo: keys::Combo) {
+        let i = self.model.recording;
+        match self.model.record(combo) {
+            Ok(true) => {
+                if let Some(i) = i {
+                    banners::set(OWN, &format!("Key{i}"), combo.pack());
+                }
+            }
+            Ok(false) => {}
+            Err(why) => self.notify(Note::own(Icon::Warning, "Сочетание не подойдёт", &why, Action::None)),
+        }
+    }
+
+    fn screenshot(&mut self) {
+        if std::mem::replace(&mut self.shooting, true) {
+            return;
+        }
+        let k = self.renderer.dpi() as f32 / 96.0;
+        let left = self.area.left + (self.area.right - self.area.left - self.renderer.size().cx) / 2;
+        let (x, y, w, h) = self.model.pill();
+        let px = |v: f32| (v * k).round() as i32;
+        let (l, t) = (left + px(x), self.area.top + px(y));
+        let from = RECT { left: l, top: t, right: l + px(w), bottom: t + px(h) };
+        let hwnd = self.hwnd.0 as isize;
+        background(self.hwnd, &self.tx, move || {
+            tools::screenshot(hwnd, from);
+            Event::ShotDone
+        });
     }
 
     fn check_update(&mut self, asked: bool) {
@@ -651,7 +699,9 @@ impl Island {
             Input::Key(key) => self.key(key),
             Input::Hotkey(tools::SEARCH_KEY) => self.open_search(),
             Input::Hotkey(tools::PIN_KEY) => self.pin(),
-            Input::Hotkey(tools::SHOT_KEY) => tools::screenshot(),
+            Input::Recorded(combo) => self.recorded(keys::Combo::unpack(combo)),
+            // 4 — это PrtSc, см. Hotkeys::sync.
+            Input::Hotkey(tools::SHOT_KEY | 4) => self.screenshot(),
             Input::Hotkey(tools::TERMINAL_KEY) => {
                 if !tools::terminal() {
                     let body = "Поставь Windows Terminal из Microsoft Store";
@@ -708,6 +758,7 @@ impl Island {
             Event::Proxy(p) => self.model.redraw |= self.model.set_proxy(p),
             Event::Fullscreen(on) => self.model.set_hidden(on),
             Event::Update(u) => self.set_update(u),
+            Event::ShotDone => self.shooting = false,
             Event::Icons(icons) => self.model.set_icons(icons),
             Event::Picked(path) => self.add_shortcuts(path.into_iter().collect()),
             Event::Restart(exe) => self.restart(&exe),
@@ -755,6 +806,11 @@ impl Island {
             let idle = !matches!(self.model.update, Update::Checking | Update::Downloading);
             if self.watcher.is_some() && self.model.feature(model::UPDATES) && idle && now >= self.next_update {
                 self.check_update(false);
+            }
+
+            if self.recording != self.model.recording.is_some() {
+                self.recording = !self.recording;
+                self.sync_hotkeys();
             }
 
             if let Some(watcher) = &self.watcher {
