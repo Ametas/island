@@ -3,6 +3,7 @@
 use crate::{
     anim::Spring,
     client::App,
+    dock::Icons,
     metrics::{self, Metrics},
     proxy::{Country, Delay, Proxy},
     search::{Act, Key, Search},
@@ -10,7 +11,7 @@ use crate::{
 use std::collections::VecDeque;
 
 pub const CANVAS_W: f32 = 410.0;
-pub const CANVAS_H: f32 = 456.0;
+pub const CANVAS_H: f32 = 510.0;
 pub const TOP: f32 = 8.0;
 pub const NOTE_W: f32 = 372.0;
 pub const HOVER_W: f32 = 330.0;
@@ -23,7 +24,7 @@ const BLINK: f64 = 0.53;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
 const QUEUE_MAX: usize = 5;
-const HIDDEN_Y: f32 = -456.0;
+const HIDDEN_Y: f32 = -510.0;
 const PILL_H: f32 = 32.0;
 /// Сколько спрятанного островка торчит из-под края экрана: в покое и под курсором.
 const PEEK: f32 = 4.0;
@@ -54,6 +55,9 @@ pub enum Action {
     CheckUpdate,
     InstallUpdate(String),
     Search(Act),
+    /// Запустить ярлык с полоски.
+    Launch(usize),
+    AddShortcut,
     Install,
     PickFolder,
     Cancel,
@@ -132,21 +136,23 @@ const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
 
 /// Функции на второй вкладке настроек.
 /// Номер функции — это её бит в сохранённых настройках, поэтому новые добавляем в конец.
-pub const FEATURES: [&str; 5] = [
+pub const FEATURES: [&str; 6] = [
     "Поиск: Alt + Пробел",
     "Закрепить окно: Win + Ctrl + T",
     "Не давать компьютеру уснуть",
     "Проверять обновления",
     "Терминал: Alt + ~",
+    "Полоска ярлыков",
 ];
 /// Порядок на экране.
-pub const FEATURE_ROWS: [usize; 5] = [SEARCH, PIN, TERMINAL, AWAKE, UPDATES];
+pub const FEATURE_ROWS: [usize; 6] = [SEARCH, PIN, TERMINAL, DOCK, AWAKE, UPDATES];
 pub const SEARCH: usize = 0;
 pub const PIN: usize = 1;
 pub const AWAKE: usize = 2;
 pub const UPDATES: usize = 3;
 pub const TERMINAL: usize = 4;
-pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL;
+pub const DOCK: usize = 5;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK;
 pub const FEATURES_Y: f32 = 58.0;
 pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
 pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
@@ -157,6 +163,13 @@ pub const TABS: (f32, f32, f32) = (56.0, 104.0, 100.0);
 /// Строка поиска: высота поля и каждого варианта под ним.
 pub const FIELD_H: f32 = 54.0;
 pub const ITEM_H: f32 = 42.0;
+
+/// Полоска ярлыков: просвет над ней, высота, шаг и сторона иконок. Последняя ячейка — «+».
+pub const DOCK_GAP: f32 = 8.0;
+pub const DOCK_H: f32 = 52.0;
+pub const DOCK_CELL: f32 = 40.0;
+pub const DOCK_ICON: f32 = 30.0;
+pub const DOCK_MAX: usize = 7;
 
 pub const SETUP_H: f32 = 146.0;
 /// Кнопки установщика: что делает, левый край, ширина.
@@ -182,6 +195,8 @@ pub enum Hit {
     Feature(usize),
     Version,
     Item(usize),
+    Dock(usize),
+    DockAdd,
     Install,
     Folder,
     Cancel,
@@ -240,10 +255,18 @@ pub struct Model {
     pub page: Spring,
     pub hit: Option<Hit>,
     features: u32,
-    pub feature_toggles: [Spring; 5],
+    pub feature_toggles: [Spring; 6],
     /// Горячие клавиши, которые занял кто-то другой.
     pub busy: [bool; 3],
     pub update: Update,
+    /// Пути ярлыков и их иконки. Номер растёт с каждой заменой иконок.
+    pub dock: Vec<String>,
+    pub icons: Icons,
+    pub icons_version: u32,
+    /// Насколько полоска выехала.
+    pub dock_shown: Spring,
+    /// Увеличение ячейки под курсором.
+    pub dock_zoom: [Spring; DOCK_MAX],
     pub search: Search,
     search_open: bool,
     pub caret: bool,
@@ -300,9 +323,14 @@ impl Model {
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
             features: 0,
-            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 5],
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 6],
             busy: [false; 3],
             update: Update::Idle,
+            dock: Vec::new(),
+            icons: Icons::default(),
+            icons_version: 0,
+            dock_shown: Spring::new(0.0, 0.42, 0.72, 0.004),
+            dock_zoom: [Spring::new(0.0, 0.28, 0.6, 0.006); DOCK_MAX],
             search: Search::default(),
             search_open: false,
             caret: true,
@@ -360,6 +388,40 @@ impl Model {
 
     pub fn feature(&self, i: usize) -> bool {
         self.features & 1 << i != 0
+    }
+
+    pub fn set_icons(&mut self, icons: Icons) {
+        self.icons = icons;
+        self.icons_version += 1;
+        self.redraw = true;
+    }
+
+    /// Добавляет ярлыки, пропуская повторы. `true` — полоска изменилась.
+    pub fn add_shortcuts(&mut self, paths: Vec<String>) -> bool {
+        let before = self.dock.len();
+        for p in paths {
+            let known = self.dock.iter().any(|d| d.eq_ignore_ascii_case(&p));
+            if !known && !p.contains('|') && self.dock.len() < DOCK_MAX {
+                self.dock.push(p);
+            }
+        }
+        self.dock.len() != before
+    }
+
+    pub fn remove_shortcut(&mut self, i: usize) {
+        if i < self.dock.len() {
+            self.dock.remove(i);
+            if i < self.icons.images.len() {
+                self.icons.images.remove(i);
+            }
+            self.icons_version += 1;
+            self.redraw = true;
+        }
+    }
+
+    /// Ячейки полоски вместе с «+», если для него есть место.
+    pub fn dock_cells(&self) -> usize {
+        (self.dock.len() + 1).min(DOCK_MAX)
     }
 
     pub fn set_setup(&mut self, setup: Option<Setup>) {
@@ -542,6 +604,12 @@ impl Model {
         if near(HOVER_W - BUTTON) {
             return Some(Hit::Gear);
         }
+        if self.feature(DOCK) && y > self.h.target {
+            let cells = self.dock_cells();
+            let cell = (x - (HOVER_W - cells as f32 * DOCK_CELL) / 2.0) / DOCK_CELL;
+            let inside = y > self.h.target + DOCK_GAP && cell >= 0.0 && (cell as usize) < cells;
+            return inside.then_some(if (cell as usize) < self.dock.len() { Hit::Dock(cell as usize) } else { Hit::DockAdd });
+        }
         (self.unread > 0 && y > self.h.target - 42.0 && y < self.h.target).then_some(Hit::Chat)
     }
 
@@ -552,6 +620,7 @@ impl Model {
         if let (true, Some(Hit::Item(i))) = (changed, hit) {
             self.search.selected = i;
         }
+        self.retarget();
         changed
     }
 
@@ -686,6 +755,14 @@ impl Model {
                 Hit::Toggle(i) => self.enabled ^= 1 << i,
                 Hit::Feature(i) => self.features ^= 1 << i,
                 Hit::Chat => return Some(Action::OpenTelegram),
+                Hit::DockAdd => return Some(Action::AddShortcut),
+                Hit::Dock(i) => {
+                    // Запустили — островок больше не нужен, сворачиваемся сразу.
+                    self.hover = false;
+                    self.hit = None;
+                    self.retarget();
+                    return Some(Action::Launch(i));
+                }
                 Hit::Version => {
                     return match &self.update {
                         Update::Checking | Update::Downloading => None,
@@ -778,6 +855,16 @@ impl Model {
             t.target = (self.features >> i & 1) as f32;
         }
         self.page.target = self.settings as f32;
+        let dock = self.view() == View::Hover && self.settings == 0 && self.feature(DOCK);
+        self.dock_shown.target = dock as u8 as f32;
+        for (i, z) in self.dock_zoom.iter_mut().enumerate() {
+            let hot = match self.hit {
+                Some(Hit::Dock(n)) => n == i,
+                Some(Hit::DockAdd) => i == self.dock.len(),
+                _ => false,
+            };
+            z.target = (dock && hot) as u8 as f32;
+        }
         let (w, h) = match self.view() {
             View::Clock => (pill, PILL_H),
             View::Tucked => (if self.hover { 112.0 } else { 88.0 }, PILL_H),
@@ -825,6 +912,8 @@ impl Model {
             .chain(self.parts.iter_mut())
             .chain(self.toggles.iter_mut())
             .chain(self.feature_toggles.iter_mut())
+            .chain(self.dock_zoom.iter_mut())
+            .chain([&mut self.dock_shown])
             .chain(self.sizes.iter_mut())
             .chain([&mut self.time_w])
             .chain(self.views.iter_mut())
@@ -1029,7 +1118,7 @@ mod tests {
         m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
         m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
-        let y = TOP + FEATURES_Y + TOGGLE_H * 3.5;
+        let y = TOP + FEATURES_Y + TOGGLE_H * 4.5;
         assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
         assert!(m.feature(AWAKE) && m.feature(SEARCH));
 
@@ -1039,6 +1128,37 @@ mod tests {
         assert_eq!(m.click(version.0, version.1, 1.0), None);
         m.update = Update::Available("9.0.0".into());
         assert_eq!(m.click(version.0, version.1, 1.0), Some(Action::InstallUpdate("9.0.0".into())));
+    }
+
+    #[test]
+    fn dock_shortcuts() {
+        let mut m = Model::new(clock("10:00"));
+        m.set_features(DEFAULT_FEATURES);
+        m.set_unread(2);
+        m.set_proxy(Some(proxy(3)));
+        assert!(m.add_shortcuts(vec!["C:\\a.lnk".into(), "c:\\A.lnk".into(), "C:\\b.exe".into()]));
+        assert_eq!(m.dock.len(), 2, "повтор пропущен");
+        assert!(!m.add_shortcuts(vec!["C:\\b.exe".into(), "x|y".into()]));
+        m.set_pointer(true, 0.0);
+        m.tick(1.0);
+        while m.animate(1.0 / 60.0) {
+            assert!(TOP + m.h.x + (DOCK_GAP + DOCK_H) * m.dock_shown.x < CANVAS_H);
+        }
+        // Три ячейки по центру: два ярлыка и «+».
+        let y = TOP + m.h.x + DOCK_GAP + DOCK_H / 2.0;
+        let cell = |i: f32| CANVAS_W / 2.0 + (i - 1.0) * DOCK_CELL;
+        assert_eq!(m.click(cell(2.0), y, 1.0), Some(Action::AddShortcut));
+        assert_eq!(m.click(cell(4.0), y, 1.0), None);
+        assert_eq!(m.click(cell(0.0), TOP + m.h.x + DOCK_GAP / 2.0, 1.0), None, "просвет ничего не нажимает");
+        m.point(cell(1.0), y);
+        assert_eq!((m.hit, m.dock_zoom[1].target), (Some(Hit::Dock(1)), 1.0));
+        assert_eq!(m.click(cell(1.0), y, 1.0), Some(Action::Launch(1)));
+        assert_eq!((m.view(), m.dock_shown.target), (View::Clock, 0.0));
+        m.add_shortcuts((0..20).map(|i| format!("{i}")).collect());
+        assert_eq!((m.dock.len(), m.dock_cells()), (DOCK_MAX, DOCK_MAX));
+        m.remove_shortcut(0);
+        assert_eq!(m.dock[0], "C:\\b.exe");
+        m.remove_shortcut(99);
     }
 
     #[test]

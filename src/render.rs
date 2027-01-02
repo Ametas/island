@@ -110,6 +110,8 @@ struct Surface {
     brush: ID2D1SolidColorBrush,
     /// Последний нарисованный флаг.
     flag: RefCell<Option<(Country, ID2D1BitmapBrush)>>,
+    /// Иконки полоски ярлыков и номер их версии.
+    icons: RefCell<(u32, Vec<Option<ID2D1Bitmap>>)>,
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -283,7 +285,7 @@ impl Renderer {
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, bmp.into());
-            let s = Surface { rt, brush, flag: RefCell::new(None), dc, bmp, old, bits: bits.cast(), size };
+            let s = Surface { rt, brush, flag: RefCell::new(None), icons: RefCell::default(), dc, bmp, old, bits: bits.cast(), size };
             s.rt.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
             Ok(s)
         }
@@ -507,16 +509,7 @@ impl Painter<'_> {
                     px.extend([(sum[2] / k) as u8, (sum[1] / k) as u8, (sum[0] / k) as u8, 255]);
                 }
             }
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let size = D2D_SIZE_U { width: n as u32, height: n as u32 };
-            let bitmap = self.s.rt.CreateBitmap(size, Some(px.as_ptr().cast()), n as u32 * 4, &props).ok()?;
+            let bitmap = self.bitmap(&px, n as u32)?;
             let brush = self.s.rt.CreateBitmapBrush(&bitmap, None, None).ok()?;
             *cache = Some((country, brush));
         }
@@ -866,6 +859,70 @@ impl Painter<'_> {
         }
     }
 
+    /// Полоска ярлыков. Рисуется раньше островка и выезжает из-под него.
+    unsafe fn dock(&self, m: &Model, left: f32) {
+        let p = m.dock_shown.x;
+        if p < 0.01 {
+            return;
+        }
+        let bottom = TOP + m.h.x;
+        // Почти невидимый мостик: без него курсор по пути к полоске покидал бы окно и всё сворачивалось.
+        self.color(rgba(0.0, 0.0, 0.0, 0.01));
+        self.s.rt.FillRectangle(&rect(left, bottom - 2.0, m.w.x, DOCK_GAP + 4.0), &self.s.brush);
+
+        self.opacity.set(p.clamp(0.0, 1.0));
+        let y = bottom + DOCK_GAP - (1.0 - p) * 40.0;
+        let (l, w) = (left, m.w.x);
+        self.rounded(rect(l, y, w, DOCK_H), 24.0, rgba(0.02, 0.02, 0.025, 1.0));
+        self.color(rgba(1.0, 1.0, 1.0, 0.10));
+        let edge = D2D1_ROUNDED_RECT { rect: rect(l + 0.5, y + 0.5, w - 1.0, DOCK_H - 1.0), radiusX: 23.5, radiusY: 23.5 };
+        self.s.rt.DrawRoundedRectangle(&edge, &self.s.brush, 1.0, None);
+
+        let mut icons = self.s.icons.borrow_mut();
+        if icons.0 != m.icons_version {
+            *icons = (m.icons_version, m.icons.images.iter().map(|i| self.bitmap(i.as_ref()?, m.icons.px)).collect());
+        }
+        let cells = m.dock_cells();
+        let first = l + (w - cells as f32 * DOCK_CELL) / 2.0 + DOCK_CELL / 2.0;
+        let cy = y + DOCK_H / 2.0;
+        for i in 0..cells {
+            let cx = first + i as f32 * DOCK_CELL;
+            let zoom = m.dock_zoom[i].x;
+            if i == m.dock.len() {
+                self.circle(cx, cy, 14.0 + 1.5 * zoom, rgba(1.0, 1.0, 1.0, 0.08 + 0.1 * zoom.clamp(0.0, 1.0)));
+                self.color(rgba(1.0, 1.0, 1.0, 0.8));
+                self.line((cx - 5.5, cy), (cx + 5.5, cy), 1.8);
+                self.line((cx, cy - 5.5), (cx, cy + 5.5), 1.8);
+                continue;
+            }
+            let side = DOCK_ICON * (1.0 + 0.2 * zoom);
+            let r = rect(cx - side / 2.0, cy - side / 2.0, side, side);
+            if let Some(Some(icon)) = icons.1.get(i) {
+                let linear = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+                self.s.rt.DrawBitmap(icon, Some(&r), self.opacity.get(), linear, None);
+            } else {
+                // Иконки ещё нет или файл пропал: первая буква названия.
+                self.rounded(r, 8.0, rgba(1.0, 1.0, 1.0, 0.14));
+                let letter: String = crate::dock::title(&m.dock[i]).chars().take(1).flat_map(char::to_uppercase).collect();
+                self.text(&letter, &self.r.fonts.label, r, WHITE);
+            }
+        }
+        self.opacity.set(1.0);
+    }
+
+    unsafe fn bitmap(&self, pixels: &[u8], px: u32) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: px, height: px };
+        self.s.rt.CreateBitmap(size, Some(pixels.as_ptr().cast()), px * 4, &props).ok()
+    }
+
     unsafe fn island(&self, m: &Model) {
         let rt = &self.s.rt;
         rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
@@ -880,6 +937,7 @@ impl Painter<'_> {
             radiusX: radius - inset,
             radiusY: radius - inset,
         };
+        self.dock(m, left);
         // Спрятанный островок светлеет под курсором, а при новых сообщениях становится голубым.
         let glow = m.glow.x.clamp(0.0, 1.0);
         let tint = m.badge.x.clamp(0.0, 1.0);
@@ -1123,6 +1181,17 @@ mod tests {
             m.click((CANVAS_W - HOVER_W) / 2.0 + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         };
         add("o-features", &|m| { features(m); m.update = Update::Available("0.6.0".into()) }, None);
+        // Две цветные плитки вместо иконок, у третьего ярлыка иконки нет.
+        let docked = |m: &mut Model| {
+            m.set_features(DEFAULT_FEATURES);
+            m.add_shortcuts(["Brave", "Figma", "Код"].map(|n| format!(r"C:\x\{n}.lnk")).to_vec());
+            let tile = |c: [u8; 4]| Some(c.repeat(60 * 60));
+            m.set_icons(crate::dock::Icons { px: 60, images: vec![tile([40, 90, 250, 255]), tile([200, 90, 120, 255])] });
+            dense(m);
+            hover(m);
+        };
+        add("y-dock", &|m| { docked(m); m.hit = Some(Hit::Dock(1)); m.tick(1.0) }, None);
+        add("z-dock-mid", &docked, Some(9));
         add("p-features-mid", &|m| { features(m); m.busy = [true, false, false] }, Some(8));
         add("q-search-empty", &|m| m.set_search(true, 0.0), None);
         add("r-search-calc", &|m| { m.set_search(true, 0.0); m.insert("1299*12-10%", 0.0) }, None);

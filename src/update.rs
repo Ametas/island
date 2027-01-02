@@ -136,7 +136,8 @@ pub fn child(args: &[String]) -> bool {
 
 // ---- Сам островок ---------------------------------------------------------------------------
 
-fn ask(args: &[&str]) -> std::result::Result<String, String> {
+/// Запускает свой же exe в одном из служебных режимов и возвращает его вывод.
+pub fn run_child(args: &[&str]) -> std::result::Result<Vec<u8>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = Command::new(exe)
         .args(args)
@@ -145,7 +146,12 @@ fn ask(args: &[&str]) -> std::result::Result<String, String> {
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(out.stdout)
+}
+
+fn ask(args: &[&str]) -> std::result::Result<String, String> {
+    let out = run_child(args)?;
+    let text = String::from_utf8_lossy(&out);
     match text.trim().split_once(' ') {
         Some(("ok", s)) => Ok(s.into()),
         Some(("err", s)) => Err(s.into()),

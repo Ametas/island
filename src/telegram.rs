@@ -4,6 +4,7 @@
 use crate::{
     banners::Banners,
     client::App,
+    dock::Icons,
     model::{Action, Icon, Note, Update},
     proxy::Proxy,
 };
@@ -46,6 +47,9 @@ pub enum Event {
     /// Активный сервер mihomo; `None` — он не запущен.
     Proxy(Option<Proxy>),
     Update(Update),
+    Icons(Icons),
+    /// В окне выбора указали файл для полоски ярлыков.
+    Picked(Option<String>),
     /// Новая версия уже на месте, осталось перезапуститься.
     Restart(std::path::PathBuf),
 }

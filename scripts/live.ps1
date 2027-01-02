@@ -51,6 +51,9 @@ $ALT = 18; $SPACE = 32; $CTRL = 17; $SHIFT = 16; $WIN = 91; $ENTER = 13; $ESC = 
 
 # ---- Островок ----
 MoveTo 5 400
+New-Item HKCU:\Software\Ostrov -Force | Out-Null
+$pad = "$env:WINDIR\System32\notepad.exe"
+Set-ItemProperty HKCU:\Software\Ostrov Dock "$pad|$env:WINDIR\explorer.exe|C:\missing.lnk"
 $p = Start-Process $exe -PassThru
 Report 'Запуск'
 Report 'Свёрнут'
@@ -60,12 +63,39 @@ Report 'Раскрыт'
 Shot 'live-open'
 Click 137 36; Shot 'live-settings'
 Click 20 36; Shot 'live-features'
-Click 100 (8 + 58 + 34 * 3 + 17)
+Click 100 (8 + 58 + 34 * 4 + 17)
 Check 'запрет сна включён' ((powercfg /requests | Out-String) -match 'ostrov')
-Click 100 (8 + 58 + 34 * 3 + 17)
+Click 100 (8 + 58 + 34 * 4 + 17)
 Check 'запрет сна снят' (-not ((powercfg /requests | Out-String) -match 'ostrov'))
-Click 100 (8 + 58 + 34 * 5 + 23); Start-Sleep 8; Shot 'live-update'
+Click 100 (8 + 58 + 34 * 6 + 23); Start-Sleep 8; Shot 'live-update'
 MoveTo 5 400
+
+# ---- Полоска ярлыков ----
+# С прокси раскрытый островок высотой 74 + 218 + 26 + 15 * 3, под ним просвет 8 и полоска 52.
+$dockY = 8 + 74 + 218 + 26 + 45 + 8 + 26
+function Dock($i) { [int](40 * ($i - 1.5)) }
+Start-Sleep 1; MoveTo $middle 24; Start-Sleep 2
+MoveTo ($middle + (Dock 1)) ($dockY - 30); Start-Sleep -Milliseconds 300
+MoveTo ($middle + (Dock 1)) $dockY; Start-Sleep 1; Shot 'live-dock'
+Set-Clipboard "$env:WINDIR\regedit.exe"
+Click (Dock 3) $dockY; Start-Sleep 5
+"Окно выбора: $(Title ([Win.Api]::GetForegroundWindow()))"
+Keys $CTRL, 86; Start-Sleep 1; Keys $ENTER; Start-Sleep 4
+$saved = (Get-ItemProperty HKCU:\Software\Ostrov).Dock
+Check "ярлык добавлен: $saved" ($saved -match 'regedit')
+MoveTo 5 400; Start-Sleep 2; MoveTo $middle 24; Start-Sleep 2; Shot 'live-dock-added'
+# Ячеек стало пять: убираем третью, «missing», через правый клик.
+MoveTo $middle $dockY; Start-Sleep 1
+[Win.Api]::mouse_event(8, 0, 0, 0, 0); [Win.Api]::mouse_event(16, 0, 0, 0, 0); Start-Sleep 1
+Keys 40; Keys 40; Keys $ENTER; Start-Sleep 1
+$saved = (Get-ItemProperty HKCU:\Software\Ostrov).Dock
+Check "ярлык убран: $saved" ($saved -notmatch 'missing')
+MoveTo 5 400; Start-Sleep 2; MoveTo $middle 24; Start-Sleep 2
+Click (Dock 0) $dockY; Start-Sleep 3
+Check 'ярлык запустил блокнот' (Get-Process notepad -ErrorAction SilentlyContinue)
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+MoveTo 5 400
+Report 'После полоски'
 
 # ---- Поиск ----
 Set-Clipboard 'пусто'

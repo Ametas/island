@@ -30,16 +30,16 @@ fn link() -> Option<PathBuf> {
     Some(base.join(r"Microsoft\Windows\Start Menu\Programs").join("Островок.lnk"))
 }
 
-fn set_str(key: &str, name: &str, value: &str) -> Result<()> {
+pub fn set_str(key: &str, name: &str, value: &str) -> Result<()> {
     let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     let (data, size) = (Some(value.as_ptr().cast()), value.len() as u32 * 2);
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_SZ.0, data, size).ok() }
 }
 
-fn get_str(key: &str, name: &str) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut size = size_of_val(&buf) as u32;
+pub fn get_str(key: &str, name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 8192];
+    let mut size = buf.len() as u32 * 2;
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     let out = Some(buf.as_mut_ptr().cast());
     unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, out, Some(&mut size)).ok().ok()? };

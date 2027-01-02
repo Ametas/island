@@ -7,6 +7,7 @@ mod anim;
 mod banners;
 mod calc;
 mod client;
+mod dock;
 mod hook;
 mod install;
 mod metrics;
@@ -39,7 +40,7 @@ use windows::{
             WinRT::{RoInitialize, RO_INIT_SINGLETHREADED},
         },
         UI::{
-            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Shell::{DragAcceptFiles, HDROP},
             WindowsAndMessaging::*,
         },
     },
@@ -70,6 +71,8 @@ enum Input {
     Hotkey(usize),
     /// Окно потеряло фокус.
     Blur,
+    /// На островок перетащили файлы (HDROP).
+    Drop(usize),
 }
 
 thread_local! {
@@ -106,6 +109,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_SYSKEYDOWN if wp.0 == VK_F4.0 as usize => push(Input::Key(VK_ESCAPE)),
         // Отпущенный Alt иначе уводит фокус в несуществующее меню окна и съедает следующую букву.
         WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_KEYMENU as usize => {}
+        WM_DROPFILES => push(Input::Drop(wp.0)),
         WM_HOTKEY => push(Input::Hotkey(wp.0)),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Input::Blur),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -183,6 +187,18 @@ fn set_autostart(on: bool) {
     }
 }
 
+/// Меню ярлыка на полоске.
+fn shortcut_menu(hwnd: HWND, title: &str) -> Result<i32> {
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        // «&» в названии меню приняло бы за подчёркивание буквы.
+        let remove = HSTRING::from(format!("Убрать «{}»", title.replace('&', "&&")));
+        AppendMenuW(menu, MF_STRING, 1, w!("Открыть"))?;
+        AppendMenuW(menu, MF_STRING, 2, &remove)?;
+        show_menu(hwnd, menu)
+    }
+}
+
 fn menu(hwnd: HWND) -> Result<i32> {
     unsafe {
         let menu = CreatePopupMenu()?;
@@ -195,6 +211,12 @@ fn menu(hwnd: HWND) -> Result<i32> {
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(menu, MF_STRING, 3, w!("Выход"))?;
+        show_menu(hwnd, menu)
+    }
+}
+
+fn show_menu(hwnd: HWND, menu: HMENU) -> Result<i32> {
+    unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
         // Иначе меню не закроется по клику мимо него.
@@ -207,7 +229,7 @@ fn menu(hwnd: HWND) -> Result<i32> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if update::child(&args) {
+    if update::child(&args) || dock::child(&args) {
         return Ok(());
     }
     if args == ["--uninstall"] {
@@ -315,6 +337,8 @@ impl Island {
             let known = setting("KnownFeatures", 0b1111);
             let saved = setting("Features", model::DEFAULT_FEATURES);
             model.set_features(saved | model::DEFAULT_FEATURES & !known);
+            model.dock = dock::load();
+            DragAcceptFiles(hwnd, true);
         } else {
             model.set_setup(Some(Setup { dir: setup_dir.display().to_string(), error: None }));
         }
@@ -336,6 +360,7 @@ impl Island {
             setup_dir,
         };
         island.apply_features();
+        island.fetch_icons();
         Ok(island)
     }
 
@@ -354,6 +379,31 @@ impl Island {
         (note.body, note.lines) = self.renderer.fit(&note.body);
         self.model.push(note, self.now());
         self.raise();
+    }
+
+    fn fetch_icons(&self) {
+        if self.watcher.is_some() && !self.model.dock.is_empty() {
+            // Запас на увеличение под курсором.
+            let px = (model::DOCK_ICON * 1.2 * self.renderer.dpi() as f32 / 96.0).ceil() as u32;
+            background(self.hwnd, &self.tx, move || Event::Icons(dock::fetch_icons(px)));
+        }
+    }
+
+    fn add_shortcuts(&mut self, paths: Vec<String>) {
+        if self.model.add_shortcuts(paths) {
+            dock::save(&self.model.dock);
+            self.model.redraw = true;
+            self.fetch_icons();
+        }
+    }
+
+    fn launch_shortcut(&mut self, i: usize) {
+        if let Some(path) = self.model.dock.get(i).cloned() {
+            if !client::launch(&path) {
+                let body = format!("«{}» не открывается. Убрать: правый клик по ярлыку", dock::title(&path));
+                self.notify(Note::own(Icon::Warning, "Ярлык не работает", &body, Action::None));
+            }
+        }
     }
 
     fn apply_features(&mut self) {
@@ -536,6 +586,11 @@ impl Island {
                 // После копирования возвращаем фокус: дальше обычно Ctrl+V.
                 self.close_search(matches!(act, Act::Copy(_)));
             }
+            Action::Launch(i) => self.launch_shortcut(i),
+            Action::AddShortcut => {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                background(self.hwnd, &self.tx, || Event::Picked(dock::pick()));
+            }
             Action::PickFolder => {
                 if let Some(dir) = install::pick_folder(self.hwnd) {
                     self.model.set_setup(Some(Setup { dir: dir.display().to_string(), error: None }));
@@ -584,7 +639,10 @@ impl Island {
             Input::Moved => {
                 let (area, dpi) = placement();
                 self.area = area;
-                self.renderer.set_dpi(dpi);
+                if dpi != self.renderer.dpi() {
+                    self.renderer.set_dpi(dpi);
+                    self.fetch_icons();
+                }
                 self.animations = animations_enabled();
                 self.model.redraw = true;
             }
@@ -599,6 +657,19 @@ impl Island {
                 }
             }
             Input::Blur if self.model.search_open() => self.close_search(false),
+            Input::Drop(h) => self.add_shortcuts(dock::dropped(HDROP(h as _))),
+            Input::Menu if matches!(self.model.hit, Some(model::Hit::Dock(_))) => {
+                let Some(model::Hit::Dock(i)) = self.model.hit else { return Ok(()) };
+                let title = self.model.dock.get(i).map(|p| dock::title(p)).unwrap_or_default();
+                match shortcut_menu(self.hwnd, &title)? {
+                    1 => self.launch_shortcut(i),
+                    2 => {
+                        self.model.remove_shortcut(i);
+                        dock::save(&self.model.dock);
+                    }
+                    _ => {}
+                }
+            }
             Input::Menu if self.watcher.is_some() => match menu(self.hwnd)? {
                 1 => {
                     self.model.set_tucked(false);
@@ -635,6 +706,8 @@ impl Island {
             Event::Proxy(p) => self.model.redraw |= self.model.set_proxy(p),
             Event::Fullscreen(on) => self.model.set_hidden(on),
             Event::Update(u) => self.set_update(u),
+            Event::Icons(icons) => self.model.set_icons(icons),
+            Event::Picked(path) => self.add_shortcuts(path.into_iter().collect()),
             Event::Restart(exe) => self.restart(&exe),
         }
     }
