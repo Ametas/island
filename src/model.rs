@@ -5,6 +5,7 @@ use crate::{
     client::App,
     metrics::{self, Metrics},
     proxy::{Country, Delay, Proxy},
+    search::{Act, Key, Search},
 };
 use std::collections::VecDeque;
 
@@ -18,6 +19,7 @@ pub const HEADER_H: f32 = 74.0;
 pub const METRICS_H: f32 = 218.0;
 
 const HOVER_DELAY: f64 = 0.18;
+const BLINK: f64 = 0.53;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
 const QUEUE_MAX: usize = 5;
@@ -34,14 +36,36 @@ pub enum View {
     Note = 2,
     /// Спрятан за край экрана: содержимого нет, видна только полоска.
     Tucked = 3,
+    Search = 4,
+    /// Установщик.
+    Setup = 5,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Action {
+    /// Просто закрыть уведомление.
+    None,
     OpenTelegram,
     OpenPrivacySettings,
     /// Настройки свёрнутого вида изменились, пора их сохранить.
     SaveParts,
+    /// Переключили функцию: сохранить и применить.
+    SaveFeatures,
+    CheckUpdate,
+    InstallUpdate(String),
+    Search(Act),
+    Install,
+    PickFolder,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Icon {
+    #[default]
+    Telegram,
+    Pin,
+    Update,
+    Warning,
 }
 
 #[derive(Clone, Debug)]
@@ -50,8 +74,16 @@ pub struct Note {
     pub body: String,
     pub action: Action,
     pub app: App,
+    pub icon: Icon,
     /// Сколько строк занимает текст (0–2), считает рендер.
     pub lines: u8,
+}
+
+impl Note {
+    /// Сообщение от самого островка.
+    pub fn own(icon: Icon, title: &str, body: &str, action: Action) -> Self {
+        Self { title: title.into(), body: body.into(), action, app: App::default(), icon, lines: 1 }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -97,6 +129,35 @@ pub const PREVIEW_Y: f32 = 72.0;
 pub const TOGGLES_Y: f32 = 102.0;
 pub const TOGGLE_H: f32 = 34.0;
 const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
+
+/// Функции на второй вкладке настроек.
+pub const FEATURES: [&str; 4] =
+    ["Поиск: Alt + Пробел", "Закрепить окно: Win + Ctrl + T", "Не давать компьютеру уснуть", "Проверять обновления"];
+pub const SEARCH: usize = 0;
+pub const PIN: usize = 1;
+pub const AWAKE: usize = 2;
+pub const UPDATES: usize = 3;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES;
+pub const FEATURES_Y: f32 = 58.0;
+pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
+pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
+const FEATURES_H: f32 = VERSION_Y + 46.0;
+/// Вкладки настроек: левый край первой, шаг, ширина.
+pub const TABS: (f32, f32, f32) = (56.0, 104.0, 100.0);
+
+/// Строка поиска: высота поля и каждого варианта под ним.
+pub const FIELD_H: f32 = 54.0;
+pub const ITEM_H: f32 = 42.0;
+
+pub const SETUP_H: f32 = 146.0;
+/// Кнопки установщика: что делает, левый край, ширина.
+pub const SETUP_BUTTONS: [(Hit, &str, f32, f32); 3] = [
+    (Hit::Install, "Установить", 20.0, 126.0),
+    (Hit::Folder, "Другая папка", 154.0, 110.0),
+    (Hit::Cancel, "Отмена", 272.0, 80.0),
+];
+pub const SETUP_BUTTON_Y: f32 = 94.0;
+
 /// Центры круглых кнопок от краёв островка.
 pub const BUTTON: f32 = 28.0;
 const BUTTON_HIT: f32 = 20.0;
@@ -108,6 +169,28 @@ pub enum Hit {
     Back,
     Toggle(usize),
     Chat,
+    Tab(u8),
+    Feature(usize),
+    Version,
+    Item(usize),
+    Install,
+    Folder,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Update {
+    Idle,
+    Checking,
+    Latest,
+    Available(String),
+    Downloading,
+    Failed(String),
+}
+
+pub struct Setup {
+    pub dir: String,
+    pub error: Option<String>,
 }
 
 pub struct Model {
@@ -124,7 +207,7 @@ pub struct Model {
     pub w: Spring,
     pub h: Spring,
     pub y: Spring,
-    pub views: [Spring; 3],
+    pub views: [Spring; 6],
     pub icon: Spring,
     /// Прозрачность всего окна.
     pub alpha: Spring,
@@ -143,10 +226,22 @@ pub struct Model {
     measure: Measure,
     /// Положение тогглеров.
     pub toggles: [Spring; 5],
-    settings: bool,
-    /// 0 — главная страница, 1 — настройки.
+    /// Открытая страница: 0 — главная, 1 — свёрнутый вид, 2 — функции.
+    settings: u8,
     pub page: Spring,
     pub hit: Option<Hit>,
+    features: u32,
+    pub feature_toggles: [Spring; 4],
+    /// Горячие клавиши, которые занял кто-то другой.
+    pub busy: [bool; 2],
+    pub update: Update,
+    pub search: Search,
+    search_open: bool,
+    pub caret: bool,
+    blink_at: f64,
+    pub setup: Option<Setup>,
+    /// Картинка изменилась без анимации.
+    pub redraw: bool,
     /// Полоски загрузки: ЦП, память, ГП, диск.
     pub bars: [Spring; 4],
     queue: VecDeque<Note>,
@@ -179,7 +274,7 @@ impl Model {
             w: Spring::new(32.0, 0.46, 0.72, 0.1),
             h: Spring::new(32.0, 0.42, 0.76, 0.1),
             y: Spring::new(-50.0, 0.44, 0.58, 0.1),
-            views: [presence(0.0), presence(0.0), presence(0.0)],
+            views: [presence(0.0); 6],
             icon: Spring::new(1.0, 0.45, 0.55, 0.004),
             alpha: Spring::new(1.0, 0.3, 1.0, 0.004),
             glow: Spring::new(0.0, 0.3, 1.0, 0.004),
@@ -192,9 +287,19 @@ impl Model {
             time_w: Spring::new(0.0, 0.3, 1.0, 0.05),
             measure: Box::new(|s, small| s.chars().count() as f32 * if small { 5.5 } else { 7.0 }),
             toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 5],
-            settings: false,
+            settings: 0,
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
+            features: 0,
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 4],
+            busy: [false; 2],
+            update: Update::Idle,
+            search: Search::default(),
+            search_open: false,
+            caret: true,
+            blink_at: 0.0,
+            setup: None,
+            redraw: false,
             bars: [Spring::new(0.0, 0.5, 1.0, 0.1); 4],
             queue: VecDeque::new(),
             note_shown: 0.0,
@@ -211,7 +316,11 @@ impl Model {
     }
 
     pub fn view(&self) -> View {
-        if self.tucked {
+        if self.setup.is_some() {
+            View::Setup
+        } else if self.search_open {
+            View::Search
+        } else if self.tucked {
             View::Tucked
         } else if self.note_live {
             View::Note
@@ -220,6 +329,68 @@ impl Model {
         } else {
             View::Clock
         }
+    }
+
+    /// Поиск и установщик показываем даже поверх полноэкранного приложения: их открыл сам человек.
+    fn asked(&self) -> bool {
+        matches!(self.view(), View::Search | View::Setup)
+    }
+
+    pub fn concealed(&self) -> bool {
+        self.hidden && !self.asked()
+    }
+
+    pub fn set_features(&mut self, features: u32) {
+        self.features = features;
+        self.retarget();
+    }
+
+    pub fn features(&self) -> u32 {
+        self.features
+    }
+
+    pub fn feature(&self, i: usize) -> bool {
+        self.features & 1 << i != 0
+    }
+
+    pub fn set_setup(&mut self, setup: Option<Setup>) {
+        self.setup = setup;
+        self.redraw = true;
+        self.retarget();
+    }
+
+    pub fn search_open(&self) -> bool {
+        self.search_open
+    }
+
+    pub fn set_search(&mut self, open: bool, now: f64) {
+        if open && !self.search_open {
+            self.search = Search::default();
+            self.note_live = false;
+        }
+        self.search_open = open;
+        self.hover = false;
+        self.hover_at = None;
+        self.hit = None;
+        self.typed(now);
+    }
+
+    pub fn insert(&mut self, s: &str, now: f64) {
+        self.search.insert(s);
+        self.typed(now);
+    }
+
+    pub fn key(&mut self, key: Key, now: f64) {
+        self.search.key(key);
+        self.typed(now);
+    }
+
+    /// После любого ввода каретка видна и начинает мигать заново.
+    fn typed(&mut self, now: f64) {
+        self.caret = true;
+        self.blink_at = now + BLINK;
+        self.redraw = true;
+        self.tick(now);
     }
 
     pub fn set_clock(&mut self, clock: Clock) {
@@ -324,14 +495,37 @@ impl Model {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
-        if self.view() != View::Hover {
-            return None;
+        let y = y - TOP;
+        match self.view() {
+            View::Hover => {}
+            View::Search => {
+                let row = (y - FIELD_H) / ITEM_H;
+                return (row >= 0.0 && (row as usize) < self.search.items.len()).then_some(Hit::Item(row as usize));
+            }
+            View::Setup => {
+                let x = x - (CANVAS_W - NOTE_W) / 2.0;
+                let inside = (SETUP_BUTTON_Y..SETUP_BUTTON_Y + 34.0).contains(&y);
+                let button = SETUP_BUTTONS.iter().find(|(_, _, left, w)| inside && (*left..left + w).contains(&x));
+                return button.map(|b| b.0);
+            }
+            _ => return None,
         }
-        let (x, y) = (x - (CANVAS_W - HOVER_W) / 2.0, y - TOP);
+        let x = x - (CANVAS_W - HOVER_W) / 2.0;
         let near = |cx: f32| (x - cx).abs() < BUTTON_HIT && (y - BUTTON).abs() < BUTTON_HIT;
-        if self.settings {
+        if self.settings > 0 {
             if near(BUTTON) {
                 return Some(Hit::Back);
+            }
+            if y < FEATURES_Y - 8.0 {
+                let tab = (x - TABS.0) / TABS.1;
+                return (0.0..2.0).contains(&tab).then_some(Hit::Tab(tab as u8 + 1));
+            }
+            if self.settings == 2 {
+                let row = (y - FEATURES_Y) / TOGGLE_H;
+                if row >= 0.0 && (row as usize) < FEATURES.len() {
+                    return Some(Hit::Feature(row as usize));
+                }
+                return (y > VERSION_Y && x > HOVER_W - VERSION_BUTTON.0 - 24.0).then_some(Hit::Version);
             }
             let row = (y - TOGGLES_Y) / TOGGLE_H;
             return (row >= 0.0 && (row as usize) < PARTS.len()).then_some(Hit::Toggle(row as usize));
@@ -345,7 +539,11 @@ impl Model {
     /// Курсор сдвинулся. `true` — подсветка изменилась, нужен новый кадр.
     pub fn point(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);
-        std::mem::replace(&mut self.hit, hit) != hit
+        let changed = std::mem::replace(&mut self.hit, hit) != hit;
+        if let (true, Some(Hit::Item(i))) = (changed, hit) {
+            self.search.selected = i;
+        }
+        changed
     }
 
     /// Возвращает `true`, если картинка изменилась.
@@ -430,6 +628,7 @@ impl Model {
     /// Прячет островок за верхний край экрана или возвращает обратно.
     pub fn set_tucked(&mut self, tucked: bool) {
         self.tucked = tucked;
+        self.search_open = false;
         self.queue.clear();
         self.note_live = false;
         // Островок уезжает из-под курсора, поэтому наведение отсчитываем заново.
@@ -447,12 +646,21 @@ impl Model {
     }
 
     pub fn click(&mut self, x: f32, y: f32, now: f64) -> Option<Action> {
+        if self.asked() {
+            return match self.hit_test(x, y)? {
+                Hit::Item(i) => self.search.items.get(i).map(|i| Action::Search(i.act.clone())),
+                Hit::Install => Some(Action::Install),
+                Hit::Folder => Some(Action::PickFolder),
+                Hit::Cancel => Some(Action::Cancel),
+                _ => None,
+            };
+        }
         if self.tucked {
             self.set_tucked(false);
             return None;
         }
         if self.note_live {
-            let action = self.note.as_ref().map(|n| n.action);
+            let action = self.note.as_ref().map(|n| n.action.clone());
             self.note_live = false;
             // Курсор ещё над островком, но раскрывать часы сразу после клика ни к чему.
             self.hover = false;
@@ -463,14 +671,28 @@ impl Model {
         if self.view() == View::Hover {
             let hit = self.hit_test(x, y)?;
             match hit {
-                Hit::Gear => self.settings = true,
-                Hit::Back => self.settings = false,
+                Hit::Gear => self.settings = 1,
+                Hit::Back => self.settings = 0,
+                Hit::Tab(i) => self.settings = i,
                 Hit::Toggle(i) => self.enabled ^= 1 << i,
+                Hit::Feature(i) => self.features ^= 1 << i,
                 Hit::Chat => return Some(Action::OpenTelegram),
+                Hit::Version => {
+                    return match &self.update {
+                        Update::Checking | Update::Downloading => None,
+                        Update::Available(v) => Some(Action::InstallUpdate(v.clone())),
+                        _ => Some(Action::CheckUpdate),
+                    }
+                }
+                _ => return None,
             }
             self.retarget();
             self.point(x, y);
-            return matches!(hit, Hit::Toggle(_)).then_some(Action::SaveParts);
+            return match hit {
+                Hit::Toggle(_) => Some(Action::SaveParts),
+                Hit::Feature(_) => Some(Action::SaveFeatures),
+                _ => None,
+            };
         }
         (self.unread > 0).then_some(Action::OpenTelegram)
     }
@@ -490,14 +712,19 @@ impl Model {
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
             self.hover = true;
-            self.settings = false;
+            self.settings = 0;
             self.page.target = 0.0;
             self.page.snap();
         }
         if self.note_deadline().is_some_and(|t| now >= t) {
             self.note_live = false;
         }
-        if !self.note_live {
+        if self.search_open && now >= self.blink_at {
+            self.caret = !self.caret;
+            self.blink_at = now + BLINK;
+            self.redraw = true;
+        }
+        if !self.note_live && !self.asked() {
             if let Some(next) = self.queue.pop_front() {
                 if next.app.client.is_some() {
                     self.app = next.app.clone();
@@ -516,15 +743,13 @@ impl Model {
 
     /// Когда проснуться, даже если ничего не произойдёт (кроме смены минуты).
     pub fn deadline(&self) -> Option<f64> {
-        match (self.hover_at, self.note_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let blink = self.search_open.then_some(self.blink_at);
+        [self.hover_at, self.note_deadline(), blink].into_iter().flatten().reduce(f64::min)
     }
 
     fn retarget(&mut self) {
         let unread = self.unread > 0;
-        let preview = self.view() == View::Hover && self.settings;
+        let preview = self.view() == View::Hover && self.settings > 0;
         let shown = [
             self.metrics.is_some(),
             self.metrics.is_some(),
@@ -540,11 +765,20 @@ impl Model {
             self.parts[i].target = (on && shown[i]) as u8 as f32;
             pill += (self.sizes[i].target + GAP) * self.parts[i].target;
         }
-        self.page.target = self.settings as u8 as f32;
+        for (i, t) in self.feature_toggles.iter_mut().enumerate() {
+            t.target = (self.features >> i & 1) as f32;
+        }
+        self.page.target = self.settings as f32;
         let (w, h) = match self.view() {
             View::Clock => (pill, PILL_H),
             View::Tucked => (if self.hover { 112.0 } else { 88.0 }, PILL_H),
-            View::Hover if self.settings => (HOVER_W, SETTINGS_H),
+            View::Hover if self.settings == 1 => (HOVER_W, SETTINGS_H),
+            View::Hover if self.settings == 2 => (HOVER_W, FEATURES_H),
+            View::Search => {
+                let n = self.search.items.len();
+                (NOTE_W, FIELD_H + ITEM_H * n as f32 + if n > 0 { 8.0 } else { 0.0 })
+            }
+            View::Setup => (NOTE_W, SETUP_H),
             View::Hover => {
                 (HOVER_W, HEADER_H + METRICS_H + self.proxy_h() + if unread { 34.0 } else { 0.0 })
             }
@@ -557,13 +791,13 @@ impl Model {
         self.h.target = h;
         self.badge.target = unread as u8 as f32;
         let peek = |visible: f32| visible - TOP - PILL_H;
-        (self.y.target, self.alpha.target, self.glow.target) = match (self.tucked, self.hover) {
+        (self.y.target, self.alpha.target, self.glow.target) = match (self.view() == View::Tucked, self.hover) {
             (false, _) => (0.0, 1.0, 0.0),
             (true, false) if unread => (peek(PEEK), 0.75, 0.85),
             (true, false) => (peek(PEEK), 0.5, 0.4),
             (true, true) => (peek(PEEK_HOVER), 0.95, 1.0),
         };
-        if self.hidden {
+        if self.concealed() {
             self.y.target = HIDDEN_Y;
         }
         self.roll.target = 1.0;
@@ -581,6 +815,7 @@ impl Model {
             .chain(self.bars.iter_mut())
             .chain(self.parts.iter_mut())
             .chain(self.toggles.iter_mut())
+            .chain(self.feature_toggles.iter_mut())
             .chain(self.sizes.iter_mut())
             .chain([&mut self.time_w])
             .chain(self.views.iter_mut())
@@ -613,7 +848,7 @@ mod tests {
         Clock { time: t.into(), ..Default::default() }
     }
     fn note(t: &str) -> Note {
-        Note { title: t.into(), body: "текст".into(), action: Action::OpenTelegram, app: App::default(), lines: 1 }
+        Note { title: t.into(), body: "текст".into(), action: Action::OpenTelegram, app: App::default(), icon: Icon::Telegram, lines: 1 }
     }
     fn title(m: &Model) -> &str {
         &m.note.as_ref().unwrap().title
@@ -775,6 +1010,68 @@ mod tests {
     }
 
     /// Свободного места справа и слева поровну при любых числах.
+    #[test]
+    fn features_page() {
+        let left = (CANVAS_W - HOVER_W) / 2.0;
+        let mut m = Model::new(clock("10:00"));
+        m.set_features(DEFAULT_FEATURES);
+        m.set_pointer(true, 0.0);
+        m.tick(1.0);
+        m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
+        m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
+        assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
+        let y = TOP + FEATURES_Y + TOGGLE_H * (AWAKE as f32 + 0.5);
+        assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
+        assert!(m.feature(AWAKE) && m.feature(SEARCH));
+
+        let version = (left + HOVER_W - 60.0, TOP + VERSION_Y + 15.0);
+        assert_eq!(m.click(version.0, version.1, 1.0), Some(Action::CheckUpdate));
+        m.update = Update::Checking;
+        assert_eq!(m.click(version.0, version.1, 1.0), None);
+        m.update = Update::Available("9.0.0".into());
+        assert_eq!(m.click(version.0, version.1, 1.0), Some(Action::InstallUpdate("9.0.0".into())));
+    }
+
+    #[test]
+    fn search_over_everything() {
+        let mut m = Model::new(clock("10:00"));
+        m.set_tucked(true);
+        m.set_hidden(true);
+        m.set_search(true, 0.0);
+        assert_eq!((m.view(), m.concealed(), m.y.target), (View::Search, false, 0.0));
+        assert_eq!(m.h.target, FIELD_H);
+        m.insert("2+2", 0.1);
+        assert_eq!(m.h.target, FIELD_H + 2.0 * ITEM_H + 8.0);
+        assert!(m.caret && m.deadline().is_some_and(|d| d < 1.0), "каретка мигает");
+        m.tick(0.7);
+        assert!(!m.caret);
+        let row = |i: usize| TOP + FIELD_H + ITEM_H * (i as f32 + 0.5);
+        m.point(205.0, row(1));
+        assert_eq!(m.search.selected, 1);
+        assert_eq!(m.click(205.0, row(0), 0.8), Some(Action::Search(Act::Copy("4".into()))));
+        m.set_search(false, 1.0);
+        assert_eq!((m.view(), m.concealed(), m.deadline()), (View::Tucked, true, None));
+
+        // Сообщение, пришедшее во время поиска, дождётся его конца.
+        m.set_tucked(false);
+        m.set_hidden(false);
+        m.set_search(true, 2.0);
+        m.push(note("a"), 2.1);
+        assert_eq!(m.view(), View::Search);
+        m.set_search(false, 3.0);
+        assert_eq!(m.view(), View::Note);
+    }
+
+    #[test]
+    fn setup_buttons() {
+        let mut m = Model::new(clock("10:00"));
+        m.set_setup(Some(Setup { dir: "C:\\x".into(), error: None }));
+        let left = (CANVAS_W - NOTE_W) / 2.0;
+        let clicks = SETUP_BUTTONS.map(|(_, _, x, w)| m.click(left + x + w / 2.0, TOP + SETUP_BUTTON_Y + 10.0, 0.0));
+        assert_eq!(clicks, [Some(Action::Install), Some(Action::PickFolder), Some(Action::Cancel)]);
+        assert_eq!(m.click(left + 20.0, TOP + 20.0, 0.0), None);
+    }
+
     #[test]
     fn pill_hugs_content() {
         let mut m = Model::new(clock("0:53"));

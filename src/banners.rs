@@ -21,7 +21,7 @@ impl Default for Banners {
     }
 }
 
-fn get(key: &str, name: &str) -> Option<u32> {
+pub fn get(key: &str, name: &str) -> Option<u32> {
     let (mut value, mut size) = (0u32, 4u32);
     unsafe {
         RegGetValueW(
@@ -38,14 +38,14 @@ fn get(key: &str, name: &str) -> Option<u32> {
     }
 }
 
-fn set(key: &str, name: &str, value: u32) -> bool {
+pub fn set(key: &str, name: &str, value: u32) -> bool {
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     unsafe {
         RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_DWORD.0, Some((&raw const value).cast()), 4).is_ok()
     }
 }
 
-fn delete(key: &str, name: &str) {
+pub fn delete(key: &str, name: &str) {
     unsafe {
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name));
     }

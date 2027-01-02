@@ -4,6 +4,7 @@
 use crate::{
     metrics::{of, size, uptime},
     model::*,
+    search::Act,
     proxy::{self, Country, Delay, Proxy},
 };
 use std::cell::{Cell, RefCell};
@@ -35,6 +36,15 @@ const CYAN: D2D1_COLOR_F = rgba(0.38, 0.82, 0.90, 1.0);
 const YELLOW: D2D1_COLOR_F = rgba(0.98, 0.82, 0.36, 1.0);
 const RED: D2D1_COLOR_F = rgba(1.0, 0.36, 0.34, 1.0);
 
+const SYMBOLS: PCWSTR = w!("Segoe MDL2 Assets");
+const SYMBOL_SEARCH: &str = "\u{E721}";
+const SYMBOL_CALC: &str = "\u{E8EF}";
+const SYMBOL_GLOBE: &str = "\u{E774}";
+const SYMBOL_PIN: &str = "\u{E718}";
+const SYMBOL_DOWNLOAD: &str = "\u{E896}";
+const SYMBOL_WARNING: &str = "\u{E7BA}";
+
+const FIELD_FONT: f32 = 17.0;
 const PILL_FONT: f32 = 12.5;
 const NET_FONT: f32 = 10.0;
 
@@ -83,6 +93,13 @@ struct Fonts {
     /// Две строчки скорости сети в свёрнутом виде.
     net: IDWriteTextFormat,
     net_value: IDWriteTextFormat,
+    /// Строка поиска.
+    field: IDWriteTextFormat,
+    /// Значки из системного шрифта Windows: обычные и крупные.
+    symbol: IDWriteTextFormat,
+    symbol_big: IDWriteTextFormat,
+    /// Надписи на кнопках.
+    label: IDWriteTextFormat,
     /// Проценты, прижатые вправо.
     percent: IDWriteTextFormat,
 }
@@ -126,9 +143,9 @@ impl Renderer {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font = |size: f32, weight, center: bool, wrap: bool| -> Result<IDWriteTextFormat> {
+            let make = |family: PCWSTR, size: f32, weight, center: bool, wrap: bool| -> Result<IDWriteTextFormat> {
                 let f = dwrite.CreateTextFormat(
-                    FONT,
+                    family,
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -151,6 +168,7 @@ impl Renderer {
                 f.SetTrimming(&trim, &dots)?;
                 Ok(f)
             };
+            let font = |size, weight, center, wrap| make(FONT, size, weight, center, wrap);
             let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
             let normal = DWRITE_FONT_WEIGHT_NORMAL;
             let fonts = Fonts {
@@ -163,6 +181,10 @@ impl Renderer {
                 tiny: font(11.5, normal, false, false)?,
                 net: font(NET_FONT, semi, false, false)?,
                 net_value: font(NET_FONT, semi, false, false)?,
+                field: font(FIELD_FONT, normal, false, false)?,
+                symbol: make(SYMBOLS, 15.0, normal, true, false)?,
+                symbol_big: make(SYMBOLS, 18.0, normal, true, false)?,
+                label: font(13.0, semi, true, false)?,
                 percent: font(13.0, semi, false, false)?,
             };
             fonts.percent.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
@@ -519,13 +541,146 @@ impl Painter<'_> {
         }
     }
 
-    unsafe fn settings(&self, m: &Model, l: f32) {
+    unsafe fn symbol(&self, s: &str, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.text(s, &self.r.fonts.symbol, rect(cx - 14.0, cy - 14.0, 28.0, 28.0), color);
+    }
+
+    unsafe fn rounded(&self, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        self.color(color);
+        let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+        self.s.rt.FillRoundedRectangle(&shape, &self.s.brush);
+    }
+
+    /// Прямоугольная кнопка. Главная — голубая.
+    unsafe fn label_button(&self, s: &str, r: D2D_RECT_F, main: bool, hot: bool) {
+        let color = match (main, hot) {
+            (true, false) => BLUE,
+            (true, true) => LIGHT_BLUE,
+            (false, _) => rgba(1.0, 1.0, 1.0, if hot { 0.2 } else { 0.1 }),
+        };
+        self.rounded(r, 10.0, color);
+        self.text(s, &self.r.fonts.label, r, WHITE);
+    }
+
+    unsafe fn search(&self, m: &Model, l: f32) {
+        let fonts = &self.r.fonts;
+        let s = &m.search;
+        let cy = TOP + FIELD_H / 2.0;
+        self.symbol(SYMBOL_SEARCH, l + 29.0, cy + 1.0, DIM);
+
+        let (x, w) = (l + 52.0, NOTE_W - 76.0);
+        let text = s.text();
+        if text.is_empty() {
+            self.text("Поиск или пример: 200+10%", &fonts.field, rect(x, cy - 16.0, w, 32.0), rgba(1.0, 1.0, 1.0, 0.32));
+        }
+        let width = |s: &str| text_width(&self.r.dwrite, &fonts.field, s);
+        let caret = width(&s.before_caret());
+        // Длинный запрос уезжает влево ровно настолько, чтобы каретка была видна.
+        let shift = (caret - w + 2.0).max(0.0);
+        self.s.rt.PushAxisAlignedClip(&rect(x - 1.0, TOP, w + 2.0, FIELD_H), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let full = width(&text);
+        if s.all {
+            self.rounded(rect(x - shift, cy - 12.0, full, 24.0), 3.0, D2D1_COLOR_F { a: 0.5, ..BLUE });
+        }
+        self.text(&text, &fonts.field, rect(x - shift, cy - 16.0, full + 20.0, 32.0), WHITE);
+        if m.caret && !s.all {
+            self.bar(rect(x - shift + caret, cy - 10.0, 1.5, 20.0), LIGHT_BLUE);
+        }
+        self.s.rt.PopAxisAlignedClip();
+
+        for (i, item) in s.items.iter().enumerate() {
+            let y = TOP + FIELD_H + ITEM_H * i as f32;
+            let chosen = i == s.selected;
+            if chosen {
+                self.rounded(rect(l + 10.0, y, NOTE_W - 20.0, ITEM_H), 12.0, rgba(1.0, 1.0, 1.0, 0.10));
+            }
+            let calc = matches!(item.act, Act::Copy(_));
+            let symbol = match item.act {
+                Act::Copy(_) => SYMBOL_CALC,
+                Act::Open(_) => SYMBOL_GLOBE,
+                Act::Search(_) => SYMBOL_SEARCH,
+            };
+            let mid = y + ITEM_H / 2.0;
+            self.symbol(symbol, l + 29.0, mid + 1.0, if calc { GREEN } else { DIM });
+            let hint = text_width(&self.r.dwrite, &fonts.tiny, item.hint);
+            let (font, title) = if calc { (&fonts.field, format!("= {}", item.title)) } else { (&fonts.small, item.title.clone()) };
+            self.text(&title, font, rect(x, y, w - hint - 10.0, ITEM_H - 1.0), WHITE);
+            let color = rgba(1.0, 1.0, 1.0, if chosen { 0.6 } else { 0.35 });
+            self.text(item.hint, &fonts.tiny, rect(x + w - hint, y, hint + 4.0, ITEM_H), color);
+        }
+    }
+
+    unsafe fn setup(&self, m: &Model, setup: &Setup, l: f32) {
+        let fonts = &self.r.fonts;
+        self.text("Установить Островок", &fonts.strong, rect(l + 22.0, TOP + 16.0, 320.0, 22.0), WHITE);
+        let (line, color) = match &setup.error {
+            Some(e) => (format!("Не получилось: {e}"), RED),
+            None => (format!("В папку {}", setup.dir), DIM),
+        };
+        self.text(&line, &fonts.small, rect(l + 22.0, TOP + 40.0, NOTE_W - 44.0, 20.0), color);
+        self.text("Без прав администратора", &fonts.tiny, rect(l + 22.0, TOP + 62.0, 320.0, 18.0), DIM);
+        for (hit, name, x, w) in SETUP_BUTTONS {
+            let r = rect(l + x, TOP + SETUP_BUTTON_Y, w, 34.0);
+            self.label_button(name, r, hit == Hit::Install, m.hit == Some(hit));
+        }
+    }
+
+    unsafe fn row(&self, m: &Model, hit: Hit, name: &str, active: bool, on: f32, l: f32, y: f32) {
+        if m.hit == Some(hit) {
+            self.rounded(rect(l + 12.0, y, HOVER_W - 24.0, TOGGLE_H), 10.0, rgba(1.0, 1.0, 1.0, 0.06));
+        }
+        let color = if active { WHITE } else { DIM };
+        self.text(name, &self.r.fonts.small, rect(l + 24.0, y, 232.0, TOGGLE_H), color);
+        self.toggle(on, l + HOVER_W - 24.0 - 36.0, y + TOGGLE_H / 2.0);
+    }
+
+    unsafe fn features(&self, m: &Model, l: f32) {
+        for (i, name) in FEATURES.iter().enumerate() {
+            let busy = m.busy.get(i).is_some_and(|b| *b) && m.feature(i);
+            let name = match (busy, i) {
+                (true, SEARCH) => "Alt + Пробел: занято, закрой PowerToys",
+                (true, _) => "Win + Ctrl + T: занято, закрой PowerToys",
+                _ => name,
+            };
+            let y = TOP + FEATURES_Y + TOGGLE_H * i as f32;
+            self.row(m, Hit::Feature(i), name, !busy, m.feature_toggles[i].x, l, y);
+        }
+        let y = TOP + VERSION_Y;
+        let (status, button, main) = match &m.update {
+            Update::Idle => (String::new(), "Проверить", false),
+            Update::Checking => ("проверяю…".into(), "Проверить", false),
+            Update::Latest => ("последняя".into(), "Проверить", false),
+            Update::Available(v) => (format!("есть {v}"), "Обновить", true),
+            Update::Downloading => ("скачиваю…".into(), "Обновить", false),
+            Update::Failed(_) => ("нет связи с GitHub".into(), "Повторить", false),
+        };
+        let fonts = &self.r.fonts;
+        let version = format!("Версия {}", crate::update::VERSION);
+        let middle = if status.is_empty() { 15.0 } else { 7.0 };
+        self.text(&version, &fonts.small, rect(l + 24.0, y + middle - 9.0, 160.0, 18.0), WHITE);
+        self.text(&status, &fonts.tiny, rect(l + 24.0, y + 16.0, 160.0, 15.0), if main { LIGHT_BLUE } else { DIM });
+        let (w, h) = VERSION_BUTTON;
+        self.label_button(button, rect(l + HOVER_W - 24.0 - w, y, w, h), main, m.hit == Some(Hit::Version));
+    }
+
+    /// Общая шапка страниц настроек: «назад» и вкладки с переезжающей подложкой.
+    unsafe fn settings_header(&self, m: &Model, l: f32) {
         let (bx, by) = (l + BUTTON, TOP + BUTTON);
         self.button(m, Hit::Back, bx, by);
         self.line((bx + 2.0, by - 5.0), (bx - 3.0, by + 0.5), 1.8);
         self.line((bx - 3.0, by - 0.5), (bx + 2.0, by + 5.0), 1.8);
-        self.text("Свёрнутый вид", &self.r.fonts.strong, rect(l + 52.0, by - 11.0, 200.0, 22.0), WHITE);
+        let (x, step, w) = TABS;
+        let tab = (m.page.x - 1.0).clamp(0.0, 1.0);
+        self.rounded(rect(l + x + step * tab, by - 14.0, w, 28.0), 14.0, rgba(1.0, 1.0, 1.0, 0.14));
+        for (i, name) in ["Вид", "Функции"].into_iter().enumerate() {
+            let near = 1.0 - (tab - i as f32).abs();
+            let hot = m.hit == Some(Hit::Tab(i as u8 + 1));
+            let color = rgba(1.0, 1.0, 1.0, if hot { 1.0 } else { 0.55 + 0.45 * near });
+            self.text(name, &self.r.fonts.label, rect(l + x + step * i as f32, by - 14.0, w, 28.0), color);
+        }
+    }
 
+    unsafe fn settings(&self, m: &Model, l: f32) {
         let (w, cy) = (m.pill_w(), TOP + PREVIEW_Y);
         let mut base = Matrix3x2::default();
         self.s.rt.GetTransform(&mut base);
@@ -543,17 +698,9 @@ impl Painter<'_> {
 
         for (i, name) in PARTS.iter().enumerate() {
             let y = TOP + TOGGLES_Y + TOGGLE_H * i as f32;
-            if m.hit == Some(Hit::Toggle(i)) {
-                self.color(rgba(1.0, 1.0, 1.0, 0.06));
-                let r = rect(l + 12.0, y, HOVER_W - 24.0, TOGGLE_H);
-                let row = D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 };
-                self.s.rt.FillRoundedRectangle(&row, &self.s.brush);
-            }
             let missing = i == PROXY && m.proxy.is_none();
             let name = if missing { "Прокси: Clash Verge не запущен" } else { name };
-            let color = if missing { DIM } else { WHITE };
-            self.text(name, &self.r.fonts.small, rect(l + 24.0, y, 230.0, TOGGLE_H), color);
-            self.toggle(m.toggles[i].x, l + HOVER_W - 24.0 - 36.0, y + TOGGLE_H / 2.0);
+            self.row(m, Hit::Toggle(i), name, !missing, m.toggles[i].x, l, y);
         }
     }
 
@@ -752,15 +899,33 @@ impl Painter<'_> {
                     self.text(&line, &self.r.fonts.small, rect(l + 50.0, y - 11.0, 190.0, 22.0), color);
                 }
             }
-            if page > 0.001 {
+            if page > 0.001 && page < 1.999 {
                 self.settings(m, left + (1.0 - page) * HOVER_W);
+            }
+            if page > 1.001 {
+                self.features(m, left + (2.0 - page) * HOVER_W);
+            }
+            if page > 0.001 {
+                self.settings_header(m, left + (1.0 - page).max(0.0) * HOVER_W);
             }
         });
 
         if let Some(n) = &m.note {
             self.faded(m.views[View::Note as usize].x, cx, cy, || {
                 let l = left;
-                self.telegram(l + 37.0, cy, 20.0, m.icon.x);
+                let own = match n.icon {
+                    Icon::Telegram => None,
+                    Icon::Pin => Some((SYMBOL_PIN, BLUE)),
+                    Icon::Update => Some((SYMBOL_DOWNLOAD, GREEN)),
+                    Icon::Warning => Some((SYMBOL_WARNING, ORANGE)),
+                };
+                if let Some((symbol, color)) = own {
+                    self.circle(l + 37.0, cy, 20.0 * m.icon.x.max(0.0), color);
+                    let r = rect(l + 17.0, cy - 19.0, 40.0, 40.0);
+                    self.text(symbol, &self.r.fonts.symbol_big, r, rgba(0.0, 0.0, 0.0, 0.85));
+                } else {
+                    self.telegram(l + 37.0, cy, 20.0, m.icon.x);
+                }
                 let block = 20.0 + n.lines as f32 * BODY_LINE;
                 let y = cy - block / 2.0 - 1.0;
                 self.text(&n.title, &self.r.fonts.strong, rect(l + NOTE_TEXT_X, y, NOTE_TEXT_W, 20.0), WHITE);
@@ -769,6 +934,10 @@ impl Painter<'_> {
                     self.text(&n.body, &self.r.fonts.body, r, rgba(1.0, 1.0, 1.0, 0.78));
                 }
             });
+        }
+        self.faded(m.views[View::Search as usize].x, cx, cy, || self.search(m, left));
+        if let Some(setup) = &m.setup {
+            self.faded(m.views[View::Setup as usize].x, cx, cy, || self.setup(m, setup, left));
         }
         rt.PopAxisAlignedClip();
         rt.SetTransform(&Matrix3x2::identity());
@@ -825,7 +994,7 @@ mod tests {
         let clock = |t: &str| Clock { time: t.into(), weekday: "Четверг".into(), date: "31 декабря".into() };
         let note = |r: &Renderer, body: &str| {
             let (body, lines) = r.fit(body);
-            Note { title: "Аня".into(), body, action: Action::OpenTelegram, app: Default::default(), lines }
+            Note { title: "Аня".into(), body, action: Action::OpenTelegram, app: Default::default(), icon: Icon::Telegram, lines }
         };
         let mut shots: Vec<(&str, Model)> = Vec::new();
         let mut add = |name, f: &dyn Fn(&mut Model), frames: Option<u32>| {
@@ -927,6 +1096,27 @@ mod tests {
             m.set_parts(ALL_PARTS & !(1 << NET));
             m.set_proxy(Some(server("Эстония", 44)));
         }, None);
+        let features = |m: &mut Model| {
+            dense(m);
+            m.set_features(DEFAULT_FEATURES);
+            gear(m);
+            m.click((CANVAS_W - HOVER_W) / 2.0 + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
+        };
+        add("o-features", &|m| { features(m); m.update = Update::Available("0.6.0".into()) }, None);
+        add("p-features-mid", &|m| { features(m); m.busy = [true, false] }, Some(8));
+        add("q-search-empty", &|m| m.set_search(true, 0.0), None);
+        add("r-search-calc", &|m| { m.set_search(true, 0.0); m.insert("1299*12-10%", 0.0) }, None);
+        add("s-search-url", &|m| { m.set_search(true, 0.0); m.insert("github.com/Ametas", 0.0) }, None);
+        add("t-search-long", &|m| {
+            m.set_search(true, 0.0);
+            m.insert("как сделать динамический остров для винды на расте без электрона", 0.0);
+        }, None);
+        add("u-setup", &|m| {
+            m.set_setup(Some(Setup { dir: r"C:\Users\Аня\AppData\Local\Programs\Ostrov".into(), error: None }));
+        }, None);
+        add("v-pin", &|m| m.push(Note::own(Icon::Pin, "Закреплено поверх окон", "Figma — Островок", Action::None), 0.0), None);
+        add("w-update", &|m| m.push(Note::own(Icon::Update, "Вышла версия 0.6.0", "Нажми, чтобы обновить", Action::None), 0.0), None);
+        add("x-warning", &|m| m.push(Note::own(Icon::Warning, "Alt + Пробел занят", "Закрой PowerToys", Action::None), 0.0), None);
         add("l-slow", &|m| { dense(m); m.set_proxy(Some(server("Токио", 612))); }, None);
         add("m-unknown", &|m| { dense(m); m.set_proxy(Some(server("Сервер", 240))); }, None);
         add("b-tucked-hover", &peek, None);
@@ -953,7 +1143,7 @@ mod tests {
             }
             assert_eq!(alpha(CANVAS_W / 2.0, TOP + 4.0), 255, "{name}: островок не нарисован");
             // Посреди перехода тексты полупрозрачны, яркими они обязаны быть только в конечных кадрах.
-            let bright = if name.contains("mid") { 40 } else { 200 };
+            let bright = if name.contains("mid") || name.contains("empty") { 40 } else { 200 };
             assert!(px.chunks(4).any(|p| p[0] > bright && p[1] > bright && p[2] > bright), "{name}: нет текста");
             if name.starts_with("n-") || name.starts_with("e-") || name.starts_with("f-") || name.starts_with("1-") {
                 // Отступы от содержимого до краёв островка: считаем по яркости средних строк.

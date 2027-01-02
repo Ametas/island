@@ -4,7 +4,7 @@
 use crate::{
     banners::Banners,
     client::App,
-    model::{Action, Note},
+    model::{Action, Icon, Note, Update},
     proxy::Proxy,
 };
 use std::{collections::HashMap, sync::mpsc::Sender, time::Duration};
@@ -45,6 +45,9 @@ pub enum Event {
     Fullscreen(bool),
     /// Активный сервер mihomo; `None` — он не запущен.
     Proxy(Option<Proxy>),
+    Update(Update),
+    /// Новая версия уже на месте, осталось перезапуститься.
+    Restart(std::path::PathBuf),
 }
 
 pub fn spawn(hwnd: HWND, tx: Sender<Event>) {
@@ -109,13 +112,12 @@ pub fn spawn(hwnd: HWND, tx: Sender<Event>) {
 }
 
 fn no_access() -> Note {
-    Note {
-        title: "Нет доступа к уведомлениям".into(),
-        body: "Нажми и разреши доступ приложениям".into(),
-        action: Action::OpenPrivacySettings,
-        app: App::default(),
-        lines: 1,
-    }
+    Note::own(
+        Icon::Warning,
+        "Нет доступа к уведомлениям",
+        "Нажми и разреши доступ приложениям",
+        Action::OpenPrivacySettings,
+    )
 }
 
 #[derive(Clone)]
@@ -160,6 +162,7 @@ impl Inbox {
                     body: item.body,
                     action: Action::OpenTelegram,
                     app: item.app,
+                    icon: Icon::Telegram,
                     lines: 0,
                 }));
             }
@@ -259,7 +262,7 @@ mod tests {
             .map(|e| match e {
                 Event::Note(n) => n.title,
                 Event::Unread(n, _) => format!("unread={n}"),
-                Event::Fullscreen(_) | Event::Proxy(_) => unreachable!(),
+                _ => unreachable!(),
             })
             .collect()
     }

@@ -168,7 +168,7 @@ fn parse<T: DeserializeOwned>(answer: &[u8]) -> Option<T> {
     ok.then(|| serde_json::from_slice(&answer[body..]).ok())?
 }
 
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
