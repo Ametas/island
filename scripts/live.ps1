@@ -228,8 +228,11 @@ MoveTo 400 400; Start-Sleep 1
 # Ctrl и Shift ещё зажаты и повторяются, как у живого человека
 Film 'open' 40 { foreach ($k in $CTRL, $SHIFT, 81) { [Win.Api]::keybd_event($k, 0, 0, 0) } } { foreach ($k in $CTRL, $SHIFT) { [Win.Api]::keybd_event($k, 0, 0, 0) } }
 foreach ($k in 81, $SHIFT, $CTRL) { [Win.Api]::keybd_event($k, 0, 2, 0) }
+Check "скриншотер в фокусе и с зажатыми клавишами: $(Title ([Win.Api]::GetForegroundWindow()))" ((Title ([Win.Api]::GetForegroundWindow())) -eq 'Скриншот')
 Start-Sleep 1
 Film 'close' 30 { Keys $ESC }
+Start-Sleep 1
+Check 'Esc закрыл скриншотер' ((Get-Process ostrov).Count -eq 1)
 $pad | Stop-Process -Force; Start-Sleep 2
 
 # ---- Поиск ----

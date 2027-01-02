@@ -100,6 +100,24 @@ pub fn terminal() -> bool {
     launch("wt.exe")
 }
 
+/// Выводит окно вперёд вместе с клавиатурой. Windows отказывает, если после горячей клавиши был ещё
+/// ввод, а он есть всегда: человек не успел отпустить Ctrl. Пустое движение мыши от нашего имени
+/// возвращает это право.
+pub fn focus(hwnd: HWND) {
+    unsafe {
+        for _ in 0..5 {
+            let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+            SendInput(&[nothing], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
 /// Не даёт уснуть компьютеру и погаснуть экрану, пока включено. Снимается само при выходе.
 pub fn keep_awake(on: bool) {
     let extra = if on { ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { EXECUTION_STATE(0) };

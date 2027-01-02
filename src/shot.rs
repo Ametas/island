@@ -1119,23 +1119,23 @@ impl Flow {
         let a = Area { l: mix(p.l, f.l), t: mix(p.t, f.t), r: mix(p.r, f.r), b: mix(p.b, f.b) };
         // У пилюли скруглены края, у полного экрана скругления нет.
         let round = mix(p.h(), 0).max(0) + (160.0 * t * (1.0 - t)) as i32;
-        let region = CreateRoundRectRgn(0, 0, a.w() + 1, a.h() + 1, round, round);
+        // Окно всегда размером с монитор, меняется только его вырез: форма не отстаёт от размера.
+        let region = CreateRoundRectRgn(a.l - f.l, a.t - f.t, a.r - f.l + 1, a.b - f.t + 1, round, round);
         let (cx, cy) = ((p.l + p.r) / 2, (p.t + p.b) / 2);
         // Обратно стекает сплошная тень: окошка уже нет, снимок сделан.
         let o = self.hole.unwrap_or(Area { l: cx, t: cy, r: cx, b: cy });
         let lag = hole_progress(t);
         let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * lag).round() as i32;
-        let hole = Area { l: mix(cx, o.l), t: mix(cy, o.t), r: mix(cx, o.r), b: mix(cy, o.b) };
-        let hole = CreateRectRgn(hole.l - a.l, hole.t - a.t, hole.r - a.l, hole.b - a.t);
+        let hole = CreateRectRgn(mix(cx, o.l) - f.l, mix(cy, o.t) - f.t, mix(cx, o.r) - f.l, mix(cy, o.b) - f.t);
         CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
         let _ = DeleteObject(hole.into());
-        SetWindowRgn(self.hwnd, Some(region), true);
-        // Чернота тает раньше, чем окно доросло: экран видно почти сразу.
+        // Чернота тает раньше, чем тень дошла до краёв: экран видно почти сразу.
         // А на обратном пути сгущается постепенно, пока стекает.
         let (fade, end) = if self.hole.is_some() { ((t * 1.5).min(1.0), SHADE as f32) } else { (t, 0.0) };
         let alpha = 255.0 + (end - 255.0) * fade;
         let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA);
-        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), a.l, a.t, a.w(), a.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowRgn(self.hwnd, Some(region), true);
+        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), f.l, f.t, f.w(), f.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     /// Ведёт затемнение к `target`. Прерывается, как только `stop` вернёт `true`.
@@ -1258,7 +1258,7 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     // Пока затемнение растёт, под ним неподвижный снимок: окна и видео уже замерли.
     BitBlt(shot.frame.dc, 0, 0, w, h, Some(shot.screen.dc), 0, 0, SRCCOPY)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
-    let _ = SetForegroundWindow(hwnd);
+    crate::tools::focus(hwnd);
     shot.show(&all);
     if let Some(flow) = &mut flow {
         flow.place();

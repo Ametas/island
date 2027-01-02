@@ -544,8 +544,7 @@ impl Island {
         self.model.set_search(true, self.now());
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         self.raise();
-        let _ = SetForegroundWindow(self.hwnd);
-        let _ = SetFocus(Some(self.hwnd));
+        tools::focus(self.hwnd);
     }
 
     unsafe fn close_search(&mut self, back: bool) {
