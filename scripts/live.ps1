@@ -153,6 +153,24 @@ foreach ($snip in @(44), @($WIN, $SHIFT, 83)) {
 Check 'Esc отменяет и не трогает буфер' ((Get-Clipboard) -eq 'пусто' -and (Get-Process ostrov).Count -eq 1)
 MoveTo 5 400
 
+# ---- Скриншот поверх полноэкранной программы ----
+Add-Type -Namespace Win -Name Find -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindowW(string c, string t);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr w);
+'@
+$island = [Win.Find]::FindWindowW('OstrovWindow', $null)
+$form = "Add-Type -AssemblyName System.Windows.Forms; `$f = New-Object Windows.Forms.Form; `$f.FormBorderStyle = 'None'; `$f.WindowState = 'Maximized'; `$f.BackColor = 'SteelBlue'; `$f.Add_Shown({ `$f.Activate() }); `$f.ShowDialog()"
+$full = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form -PassThru -WindowStyle Hidden
+Start-Sleep 7
+Check 'островок спрятался от полноэкранной программы' (-not [Win.Find]::IsWindowVisible($island))
+Keys 44; Start-Sleep 3
+Check 'и не вылез во время скриншота' (-not [Win.Find]::IsWindowVisible($island))
+Whole 'shot-fullscreen'
+Keys $ESC; Start-Sleep 2
+Check 'и после него тоже' (-not [Win.Find]::IsWindowVisible($island))
+$full | Stop-Process -Force; Start-Sleep 3
+Check 'вернулся, когда программа закрылась' ([Win.Find]::IsWindowVisible($island))
+
 # ---- Поиск ----
 Set-Clipboard 'пусто'
 $note = Start-Process notepad -PassThru; Start-Sleep 4

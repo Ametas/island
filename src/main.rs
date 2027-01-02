@@ -38,7 +38,7 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
             Registry::*,
             SystemInformation::GetLocalTime,
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, GetCurrentThreadId},
             WinRT::{RoInitialize, RO_INIT_SINGLETHREADED},
         },
         UI::{
@@ -232,8 +232,23 @@ fn show_menu(hwnd: HWND, menu: HMENU) -> Result<i32> {
     }
 }
 
+/// Новому процессу Windows рисует курсор с колёсиком, пока он не спросит первое сообщение.
+/// Служебным процессам это ни к чему: спрашиваем сразу.
+fn quiet_start() {
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        if PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0)).is_ok() {
+            let _ = GetMessageW(&mut msg, None, 0, 0);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        quiet_start();
+    }
     if shot::child(&args) || update::child(&args) || dock::child(&args) {
         return Ok(());
     }
@@ -389,6 +404,10 @@ impl Island {
     }
 
     fn raise(&self) {
+        // Поверх скриншотера не лезем.
+        if self.shooting {
+            return;
+        }
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
@@ -473,7 +492,11 @@ impl Island {
         }
         let k = self.renderer.dpi() as f32 / 96.0;
         let left = self.area.left + (self.area.right - self.area.left - self.renderer.size().cx) / 2;
-        let (x, y, w, h) = self.model.pill();
+        let (x, mut y, w, h) = self.model.pill();
+        if self.model.concealed() {
+            // Спрятан за полноэкранной программой: затемнение вытечет из-за верхнего края.
+            y = -h;
+        }
         let px = |v: f32| (v * k).round() as i32;
         let (l, t) = (left + px(x), self.area.top + px(y));
         let from = RECT { left: l, top: t, right: l + px(w), bottom: t + px(h) };

@@ -75,7 +75,7 @@ pub fn spawn(hwnd: HWND, tx: Sender<Event>) {
         let mut skip = 0;
         let mut warned = false;
         loop {
-            let now = is_fullscreen(hwnd);
+            let now = is_fullscreen(hwnd, fullscreen);
             if now != fullscreen {
                 fullscreen = now;
                 send(Event::Fullscreen(now));
@@ -216,10 +216,14 @@ fn parse(n: &UserNotification) -> Result<Option<Item>> {
 }
 
 /// Активное окно занимает весь основной монитор (игра, видео, презентация).
-fn is_fullscreen(own: HWND) -> bool {
+/// `before` — прежний ответ: он остаётся в силе, пока впереди окна самого островка.
+fn is_fullscreen(own: HWND, before: bool) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == own || fg == GetDesktopWindow() || fg == GetShellWindow() {
+        if fg == own {
+            return before;
+        }
+        if fg.is_invalid() || fg == GetDesktopWindow() || fg == GetShellWindow() {
             return false;
         }
         // У развёрнутого окна при автоскрытии панели задач тот же размер, но есть заголовок.
@@ -230,6 +234,9 @@ fn is_fullscreen(own: HWND) -> bool {
         let mut class = [0u16; 64];
         let n = GetClassNameW(fg, &mut class) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
+        if class.starts_with("Ostrov") {
+            return before;
+        }
         // Рабочий стол, «Пуск», поиск и Alt+Tab тоже бывают во весь экран.
         const SHELL: &[&str] = &[
             "Progman",
@@ -238,7 +245,6 @@ fn is_fullscreen(own: HWND) -> bool {
             "XamlExplorerHostIslandWindow",
             "MultitaskingViewFrame",
             "ForegroundStaging",
-            "OstrovShot",
         ];
         if SHELL.contains(&class.as_str()) {
             return false;

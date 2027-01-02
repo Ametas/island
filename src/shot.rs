@@ -1017,6 +1017,8 @@ struct Flow {
     hwnd: HWND,
     pill: Area,
     full: Area,
+    /// Окошко без затемнения: раскрывается тем же движением, из середины пилюли.
+    hole: Area,
     /// 0 — пилюля, 1 — весь экран.
     t: Spring,
 }
@@ -1029,7 +1031,7 @@ extern "system" fn flow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 const SHADE: u8 = 120;
 
 impl Flow {
-    unsafe fn new(pill: Area, full: Area) -> Result<Self> {
+    unsafe fn new(pill: Area, full: Area, hole: Area) -> Result<Self> {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(flow_proc),
@@ -1041,7 +1043,7 @@ impl Flow {
         RegisterClassW(&class);
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(ex, class.lpszClassName, None, WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
-        Ok(Self { hwnd, pill, full, t: Spring::new(0.0, 0.42, 0.9, 0.004) })
+        Ok(Self { hwnd, pill, full, hole, t: Spring::new(0.0, 0.36, 0.95, 0.004) })
     }
 
     unsafe fn place(&self) {
@@ -1052,7 +1054,13 @@ impl Flow {
         // У пилюли скруглены края, у полного экрана скругления нет.
         let round = mix(p.h(), 0).max(0) + (160.0 * t * (1.0 - t)) as i32;
         let region = CreateRoundRectRgn(0, 0, a.w() + 1, a.h() + 1, round, round);
-        SetWindowRgn(self.hwnd, Some(region), false);
+        let (cx, cy) = ((p.l + p.r) / 2, (p.t + p.b) / 2);
+        let o = self.hole;
+        let hole = Area { l: mix(cx, o.l), t: mix(cy, o.t), r: mix(cx, o.r), b: mix(cy, o.b) };
+        let hole = CreateRectRgn(hole.l - a.l, hole.t - a.t, hole.r - a.l, hole.b - a.t);
+        CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
+        let _ = DeleteObject(hole.into());
+        SetWindowRgn(self.hwnd, Some(region), true);
         // Чернота тает раньше, чем окно доросло: экран видно почти сразу.
         let fade = (t * 1.5).min(1.0);
         let alpha = 255.0 + (SHADE as f32 - 255.0) * fade;
@@ -1171,10 +1179,12 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     let _ = GetCursorPos(&mut p);
     shot.cursor = (p.x - origin.0, p.y - origin.1);
     shot.find_monitor();
-    // Окошко раскрывается из точки под курсором.
-    shot.aim(Area::new(shot.cursor, shot.cursor), true);
+    shot.set_cursor();
+    shot.aim_at_cursor();
+    shot.aim(shot.target(), true);
+    let on_screen = |a: Area| Area { l: a.l + origin.0, t: a.t + origin.1, r: a.r + origin.0, b: a.b + origin.1 };
     let full = Area { l: origin.0, t: origin.1, r: origin.0 + w, b: origin.1 + h };
-    let mut flow = pill.filter(|_| animations_enabled()).and_then(|p| Flow::new(p, full).ok());
+    let mut flow = pill.filter(|_| animations_enabled()).and_then(|p| Flow::new(p, full, on_screen(shot.drawn)).ok());
     // Пока затемнение растёт, под ним неподвижный снимок: окна и видео уже замерли.
     BitBlt(shot.frame.dc, 0, 0, w, h, Some(shot.screen.dc), 0, 0, SRCCOPY)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1192,11 +1202,11 @@ unsafe fn run(pill: Option<Area>) -> Result<()> {
     if let Some(flow) = &flow {
         flow.hide();
     }
-    shot.aim_at_cursor();
     shot.set_cursor();
     let result = work(&mut shot);
     if let Some(flow) = &mut flow {
         // Обратный путь: снимок убираем, затемнение стекает в островок.
+        flow.hole = on_screen(shot.drawn);
         flow.place();
         // Прозрачное, а не скрытое: смена активного окна посреди анимации её подтормозила бы.
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
