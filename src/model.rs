@@ -146,7 +146,7 @@ pub const FEATURES: [&str; 8] = [
     "Терминал",
     "Полоска ярлыков",
     "Скриншот",
-    "PrtSc и Win + Shift + S вместо «Ножниц»",
+    "Открывать вместо «Ножниц»",
 ];
 /// Порядок на экране.
 pub const FEATURE_ROWS: [usize; 8] = [SEARCH, PIN, TERMINAL, SHOT, SNIPPING, DOCK, AWAKE, UPDATES];
