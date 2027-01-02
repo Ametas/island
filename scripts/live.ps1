@@ -82,6 +82,7 @@ Keys $ALT, $SPACE; Start-Sleep 1; Keys $ESC; Start-Sleep 1
 Check 'Esc закрывает поиск' ([Win.Api]::GetForegroundWindow() -eq $w)
 
 # ---- Закрепление ----
+(Get-Process -Id $p.Id).Threads.Count | ForEach-Object { "Потоков: $_" }
 Keys $WIN, $CTRL, 84; Start-Sleep 1; Shot 'live-pin'
 Check 'окно закреплено' ([Win.Api]::GetWindowLongW($w, -20) -band 8)
 Keys $WIN, $CTRL, 84; Start-Sleep 1
@@ -103,7 +104,10 @@ $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Ostrov'
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Островок.lnk"
 Check 'прежний островок и установщик закрылись' ($p.HasExited -and $s.HasExited)
 Check 'файл на месте' (Test-Path "$dir\ostrov.exe")
-Check 'ярлык ведёт на него' ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq "$dir\ostrov.exe")
+# WScript.Shell не понимает русские имена файлов, поэтому читаем копию ярлыка.
+Copy-Item $link link.lnk
+$target = (New-Object -ComObject WScript.Shell).CreateShortcut("$PWD\link.lnk").TargetPath
+Check "ярлык ведёт на $target" ($target -eq "$dir\ostrov.exe")
 Get-ItemProperty $key | Format-List DisplayName, DisplayVersion, InstallLocation, UninstallString
 Check 'установленный запущен' (Get-Process ostrov | Where-Object Path -eq "$dir\ostrov.exe")
 Shot 'live-installed'

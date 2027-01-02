@@ -7,6 +7,7 @@ mod anim;
 mod banners;
 mod calc;
 mod client;
+mod hook;
 mod install;
 mod metrics;
 mod model;

@@ -177,7 +177,11 @@ impl DetailCounters {
             let Some(old) = old.disks.iter().find(same) else { continue };
             let total = (new.QueryTime - old.QueryTime).max(1) as f32;
             let idle = (new.IdleTime - old.IdleTime) as f32;
-            d.disk = d.disk.max((100.0 * (1.0 - idle / total)).clamp(0.0, 100.0));
+            // Простой Windows учитывает только при следующем обращении к диску, и тихий диск казался бы
+            // занятым. Поэтому верим и времени самих операций: больше него диск занят быть не мог.
+            let work = (new.ReadTime - old.ReadTime + new.WriteTime - old.WriteTime) as f32;
+            let busy = (1.0 - idle / total).min(work / total);
+            d.disk = d.disk.max((100.0 * busy).clamp(0.0, 100.0));
             d.read += (new.BytesRead - old.BytesRead).max(0) as f64 / dt;
             d.write += (new.BytesWritten - old.BytesWritten).max(0) as f64 / dt;
         }

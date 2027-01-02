@@ -1,6 +1,6 @@
 //! Мелкие инструменты: горячие клавиши, закрепление окон, запрет сна, буфер обмена, браузер.
 
-use crate::client::launch;
+use crate::{client::launch, hook::Hook};
 use std::{os::windows::process::CommandExt, process::Command};
 use windows::{
     core::*,
@@ -18,6 +18,8 @@ pub const PIN_KEY: usize = 1;
 #[derive(Default)]
 pub struct Hotkeys {
     have: [bool; 2],
+    /// Запасной путь для Win + Ctrl + T, если обычная регистрация не удалась.
+    hook: Option<Hook>,
 }
 
 impl Hotkeys {
@@ -27,9 +29,15 @@ impl Hotkeys {
         let mut busy = [false; 2];
         for (i, (mods, key)) in keys.into_iter().enumerate() {
             unsafe {
-                if want[i] && !self.have[i] {
+                let hooked = i == PIN_KEY && self.hook.is_some();
+                if want[i] && !self.have[i] && !hooked {
                     self.have[i] = RegisterHotKey(Some(hwnd), i as i32, mods | MOD_NOREPEAT, key.0 as u32).is_ok();
-                    busy[i] = !self.have[i];
+                    if !self.have[i] && i == PIN_KEY {
+                        self.hook = Hook::new(hwnd, PIN_KEY);
+                    }
+                    busy[i] = !self.have[i] && !(i == PIN_KEY && self.hook.is_some());
+                } else if !want[i] && hooked {
+                    self.hook = None;
                 } else if !want[i] && self.have[i] {
                     let _ = UnregisterHotKey(Some(hwnd), i as i32);
                     self.have[i] = false;

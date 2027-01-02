@@ -610,12 +610,25 @@ impl Painter<'_> {
         }
     }
 
+    /// Длинный путь сокращаем в середине: важны диск и последние папки.
+    fn short_path(&self, path: &str, width: f32) -> String {
+        let fits = |s: &str| text_width(&self.r.dwrite, &self.r.fonts.small, s) <= width;
+        let mut line = format!("В папку {path}");
+        let parts: Vec<&str> = path.split('\\').collect();
+        let mut skip = 2;
+        while !fits(&line) && skip < parts.len() {
+            line = format!("В папку {}\\…\\{}", parts[0], parts[skip..].join("\\"));
+            skip += 1;
+        }
+        line
+    }
+
     unsafe fn setup(&self, m: &Model, setup: &Setup, l: f32) {
         let fonts = &self.r.fonts;
         self.text("Установить Островок", &fonts.strong, rect(l + 22.0, TOP + 16.0, 320.0, 22.0), WHITE);
         let (line, color) = match &setup.error {
             Some(e) => (format!("Не получилось: {e}"), RED),
-            None => (format!("В папку {}", setup.dir), DIM),
+            None => (self.short_path(&setup.dir, NOTE_W - 44.0), DIM),
         };
         self.text(&line, &fonts.small, rect(l + 22.0, TOP + 40.0, NOTE_W - 44.0, 20.0), color);
         self.text("Без прав администратора", &fonts.tiny, rect(l + 22.0, TOP + 62.0, 320.0, 18.0), DIM);
@@ -638,8 +651,8 @@ impl Painter<'_> {
         for (i, name) in FEATURES.iter().enumerate() {
             let busy = m.busy.get(i).is_some_and(|b| *b) && m.feature(i);
             let name = match (busy, i) {
-                (true, SEARCH) => "Alt + Пробел: занято, закрой PowerToys",
-                (true, _) => "Win + Ctrl + T: занято, закрой PowerToys",
+                (true, SEARCH) => "Alt + Пробел занят, закрой PowerToys",
+                (true, _) => "Win + Ctrl + T не работает",
                 _ => name,
             };
             let y = TOP + FEATURES_Y + TOGGLE_H * i as f32;
