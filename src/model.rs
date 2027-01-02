@@ -136,23 +136,25 @@ const SETTINGS_H: f32 = TOGGLES_Y + TOGGLE_H * PARTS.len() as f32 + 12.0;
 
 /// Функции на второй вкладке настроек.
 /// Номер функции — это её бит в сохранённых настройках, поэтому новые добавляем в конец.
-pub const FEATURES: [&str; 6] = [
+pub const FEATURES: [&str; 7] = [
     "Поиск: Alt + Пробел",
     "Закрепить окно: Win + Ctrl + T",
     "Не давать компьютеру уснуть",
     "Проверять обновления",
     "Терминал: Alt + ~",
     "Полоска ярлыков",
+    "Скриншот: Ctrl + PrtSc",
 ];
 /// Порядок на экране.
-pub const FEATURE_ROWS: [usize; 6] = [SEARCH, PIN, TERMINAL, DOCK, AWAKE, UPDATES];
+pub const FEATURE_ROWS: [usize; 7] = [SEARCH, SHOT, PIN, TERMINAL, DOCK, AWAKE, UPDATES];
 pub const SEARCH: usize = 0;
 pub const PIN: usize = 1;
 pub const AWAKE: usize = 2;
 pub const UPDATES: usize = 3;
 pub const TERMINAL: usize = 4;
 pub const DOCK: usize = 5;
-pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK;
+pub const SHOT: usize = 6;
+pub const DEFAULT_FEATURES: u32 = 1 << SEARCH | 1 << PIN | 1 << UPDATES | 1 << TERMINAL | 1 << DOCK | 1 << SHOT;
 pub const FEATURES_Y: f32 = 58.0;
 pub const VERSION_Y: f32 = FEATURES_Y + TOGGLE_H * FEATURES.len() as f32 + 8.0;
 pub const VERSION_BUTTON: (f32, f32) = (116.0, 30.0);
@@ -255,9 +257,9 @@ pub struct Model {
     pub page: Spring,
     pub hit: Option<Hit>,
     features: u32,
-    pub feature_toggles: [Spring; 6],
+    pub feature_toggles: [Spring; 7],
     /// Горячие клавиши, которые занял кто-то другой.
-    pub busy: [bool; 3],
+    pub busy: [bool; 4],
     pub update: Update,
     /// Пути ярлыков и их иконки. Номер растёт с каждой заменой иконок.
     pub dock: Vec<String>,
@@ -323,8 +325,8 @@ impl Model {
             page: Spring::new(0.0, 0.42, 0.9, 0.002),
             hit: None,
             features: 0,
-            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 6],
-            busy: [false; 3],
+            feature_toggles: [Spring::new(0.0, 0.32, 0.72, 0.004); 7],
+            busy: [false; 4],
             update: Update::Idle,
             dock: Vec::new(),
             icons: Icons::default(),
@@ -1118,7 +1120,7 @@ mod tests {
         m.click(left + HOVER_W - BUTTON, TOP + BUTTON, 1.0);
         m.click(left + TABS.0 + TABS.1 + 20.0, TOP + BUTTON, 1.0);
         assert_eq!((m.page.target, m.h.target), (2.0, FEATURES_H));
-        let y = TOP + FEATURES_Y + TOGGLE_H * 4.5;
+        let y = TOP + FEATURES_Y + TOGGLE_H * 5.5;
         assert_eq!(m.click(left + 200.0, y, 1.0), Some(Action::SaveFeatures));
         assert!(m.feature(AWAKE) && m.feature(SEARCH));
 

@@ -15,6 +15,7 @@ mod model;
 mod proxy;
 mod render;
 mod search;
+mod shot;
 mod telegram;
 mod tools;
 mod update;
@@ -229,7 +230,7 @@ fn show_menu(hwnd: HWND, menu: HMENU) -> Result<i32> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if update::child(&args) || dock::child(&args) {
+    if shot::child(&args) || update::child(&args) || dock::child(&args) {
         return Ok(());
     }
     if args == ["--uninstall"] {
@@ -415,15 +416,15 @@ impl Island {
 
     /// Занятую клавишу пробуем снова раз в минуту: вдруг PowerToys закрыли.
     fn sync_hotkeys(&mut self) {
-        let want = [model::SEARCH, model::PIN, model::TERMINAL].map(|f| self.model.feature(f));
+        let want = [model::SEARCH, model::PIN, model::TERMINAL, model::SHOT].map(|f| self.model.feature(f));
         let busy = self.hotkeys.sync(self.hwnd, want);
         if busy != self.model.busy {
-            let new = (0..3).find(|&i| busy[i] && !self.model.busy[i]);
+            let new = (0..4).find(|&i| busy[i] && !self.model.busy[i]);
             self.model.busy = busy;
             self.model.redraw = true;
             if let Some(i) = new {
-                let key = ["Alt + Пробел", "Win + Ctrl + T", "Alt + ~"][i];
-                let body = "Её держит другая программа, например PowerToys";
+                let key = ["Alt + Пробел", "Win + Ctrl + T", "Alt + ~", "Ctrl + PrtSc"][i];
+                let body = "Её держит другая программа, например PowerToys или ShareX";
                 self.notify(Note::own(Icon::Warning, &format!("Клавиша {key} занята"), body, Action::None));
             }
         }
@@ -650,6 +651,7 @@ impl Island {
             Input::Key(key) => self.key(key),
             Input::Hotkey(tools::SEARCH_KEY) => self.open_search(),
             Input::Hotkey(tools::PIN_KEY) => self.pin(),
+            Input::Hotkey(tools::SHOT_KEY) => tools::screenshot(),
             Input::Hotkey(tools::TERMINAL_KEY) => {
                 if !tools::terminal() {
                     let body = "Поставь Windows Terminal из Microsoft Store";

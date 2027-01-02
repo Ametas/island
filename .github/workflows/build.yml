@@ -63,7 +63,9 @@ jobs:
         if: always() && github.ref != 'refs/heads/main'
         with:
           name: live
-          path: live-*.png
+          path: |
+            live-*.png
+            shot-*.png
       - uses: actions/upload-artifact@v6
         with:
           name: ostrov

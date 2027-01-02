@@ -15,19 +15,25 @@ use windows::{
 pub const SEARCH_KEY: usize = 0;
 pub const PIN_KEY: usize = 1;
 pub const TERMINAL_KEY: usize = 2;
+pub const SHOT_KEY: usize = 3;
 
 #[derive(Default)]
 pub struct Hotkeys {
-    have: [bool; 3],
+    have: [bool; 4],
     /// Запасной путь для Win + Ctrl + T, если обычная регистрация не удалась.
     hook: Option<Hook>,
 }
 
 impl Hotkeys {
     /// Приводит регистрацию к желаемой. Возвращает клавиши, которые заняты другой программой.
-    pub fn sync(&mut self, hwnd: HWND, want: [bool; 3]) -> [bool; 3] {
-        let keys = [(MOD_ALT, VK_SPACE), (MOD_WIN | MOD_CONTROL, VK_T), (MOD_ALT, VK_OEM_3)];
-        let mut busy = [false; 3];
+    pub fn sync(&mut self, hwnd: HWND, want: [bool; 4]) -> [bool; 4] {
+        let keys = [
+            (MOD_ALT, VK_SPACE),
+            (MOD_WIN | MOD_CONTROL, VK_T),
+            (MOD_ALT, VK_OEM_3),
+            (MOD_CONTROL, VK_SNAPSHOT),
+        ];
+        let mut busy = [false; 4];
         for (i, (mods, key)) in keys.into_iter().enumerate() {
             unsafe {
                 let hooked = i == PIN_KEY && self.hook.is_some();
@@ -46,6 +52,16 @@ impl Hotkeys {
             }
         }
         busy
+    }
+}
+
+/// Скриншот делает отдельный процесс, см. `shot`.
+pub fn screenshot() {
+    if let Ok(exe) = std::env::current_exe() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let _ = Command::new(exe).arg("--shot").spawn();
     }
 }
 

@@ -645,12 +645,14 @@ impl Painter<'_> {
             let name = FEATURES[i];
             let key = match i {
                 TERMINAL => Some(crate::tools::TERMINAL_KEY),
+                SHOT => Some(crate::tools::SHOT_KEY),
                 SEARCH | PIN => Some(i),
                 _ => None,
             };
             let busy = key.is_some_and(|k| m.busy[k]) && m.feature(i);
             let name = match (busy, i) {
                 (true, SEARCH) => "Alt + Пробел занят, закрой PowerToys",
+                (true, SHOT) => "Ctrl + PrtSc занят, закрой ShareX",
                 (true, TERMINAL) => "Alt + ~ занят, закрой PowerToys",
                 (true, _) => "Win + Ctrl + T не работает",
                 _ => name,
@@ -1192,7 +1194,7 @@ mod tests {
         };
         add("y-dock", &|m| { docked(m); m.hit = Some(Hit::Dock(1)); m.tick(1.0) }, None);
         add("z-dock-mid", &docked, Some(9));
-        add("p-features-mid", &|m| { features(m); m.busy = [true, false, false] }, Some(8));
+        add("p-features-mid", &|m| { features(m); m.busy = [true, false, false, false] }, Some(8));
         add("q-search-empty", &|m| m.set_search(true, 0.0), None);
         add("r-search-calc", &|m| { m.set_search(true, 0.0); m.insert("1299*12-10%", 0.0) }, None);
         add("s-search-url", &|m| { m.set_search(true, 0.0); m.insert("github.com/Ametas", 0.0) }, None);
