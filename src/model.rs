@@ -22,6 +22,7 @@ pub const METRICS_H: f32 = 218.0;
 
 const HOVER_DELAY: f64 = 0.18;
 const BLINK: f64 = 0.53;
+pub const SEARCH_DROP: f32 = 0.3;
 const NOTE_TIME: f64 = 5.5;
 const NOTE_TIME_QUEUED: f64 = 2.0;
 const QUEUE_MAX: usize = 5;
@@ -246,6 +247,10 @@ pub struct Model {
     pub w: Spring,
     pub h: Spring,
     pub y: Spring,
+    /// Насколько всё окно опущено от верха экрана: строка поиска открывается ниже.
+    pub drop: Spring,
+    /// Куда опускать поиск: доля `SEARCH_DROP` от высоты экрана.
+    pub search_y: f32,
     pub views: [Spring; 6],
     pub icon: Spring,
     /// Прозрачность всего окна.
@@ -324,6 +329,8 @@ impl Model {
             w: Spring::new(32.0, 0.46, 0.72, 0.1),
             h: Spring::new(32.0, 0.42, 0.76, 0.1),
             y: Spring::new(-50.0, 0.44, 0.58, 0.1),
+            drop: Spring::new(0.0, 0.5, 0.8, 0.1),
+            search_y: 0.0,
             views: [presence(0.0); 6],
             icon: Spring::new(1.0, 0.45, 0.55, 0.004),
             alpha: Spring::new(1.0, 0.3, 1.0, 0.004),
@@ -428,9 +435,13 @@ impl Model {
         Ok(true)
     }
 
+    pub fn drop_px(&self, dpi: u32) -> i32 {
+        (self.drop.x * dpi as f32 / 96.0).round() as i32
+    }
+
     /// Пилюля в координатах холста: левый край, верх, ширина, высота.
     pub fn pill(&self) -> (f32, f32, f32, f32) {
-        ((CANVAS_W - self.w.x) / 2.0, TOP + self.y.x, self.w.x, self.h.x)
+        ((CANVAS_W - self.w.x) / 2.0, TOP + self.y.x + self.drop.x, self.w.x, self.h.x)
     }
 
     pub fn set_icons(&mut self, icons: Icons) {
@@ -483,6 +494,8 @@ impl Model {
             self.note_live = false;
         }
         self.search_open = open;
+        // Окно уезжает из-под курсора, о чём мышь может и не сообщить.
+        self.pointer = false;
         self.hover = false;
         self.hover_at = None;
         self.hit = None;
@@ -937,6 +950,7 @@ impl Model {
         self.w.target = w;
         self.h.target = h;
         self.badge.target = unread as u8 as f32;
+        self.drop.target = if self.view() == View::Search { self.search_y } else { 0.0 };
         let peek = |visible: f32| visible - TOP - PILL_H;
         (self.y.target, self.alpha.target, self.glow.target) = match (self.view() == View::Tucked, self.hover) {
             (false, _) => (0.0, 1.0, 0.0),
@@ -956,7 +970,7 @@ impl Model {
     }
 
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.w, &mut self.h, &mut self.y, &mut self.roll, &mut self.badge, &mut self.icon]
+        [&mut self.w, &mut self.h, &mut self.y, &mut self.drop, &mut self.roll, &mut self.badge, &mut self.icon]
             .into_iter()
             .chain([&mut self.alpha, &mut self.glow, &mut self.page])
             .chain(self.bars.iter_mut())
@@ -1250,7 +1264,9 @@ mod tests {
         let mut m = Model::new(clock("10:00"));
         m.set_tucked(true);
         m.set_hidden(true);
+        m.search_y = 300.0;
         m.set_search(true, 0.0);
+        assert_eq!(m.drop.target, 300.0);
         assert_eq!((m.view(), m.concealed(), m.y.target), (View::Search, false, 0.0));
         assert_eq!(m.h.target, FIELD_H);
         m.insert("2+2", 0.1);
@@ -1263,6 +1279,7 @@ mod tests {
         assert_eq!(m.search.selected, 1);
         assert_eq!(m.click(205.0, row(0), 0.8), Some(Action::Search(Act::Copy("4".into()))));
         m.set_search(false, 1.0);
+        assert_eq!(m.drop.target, 0.0, "после поиска островок возвращается наверх");
         assert_eq!((m.view(), m.concealed(), m.deadline()), (View::Tucked, true, None));
 
         // Сообщение, пришедшее во время поиска, дождётся его конца.

@@ -155,7 +155,9 @@ MoveTo 5 400
 Set-Clipboard 'пусто'
 $note = Start-Process notepad -PassThru; Start-Sleep 4
 $w = [Win.Api]::GetForegroundWindow(); "Активное окно: $(Title $w)"
-Keys $ALT, $SPACE; Start-Sleep 1
+Keys $ALT, $SPACE
+foreach ($i in 1..4) { Shot "live-drop-$i"; Start-Sleep -Milliseconds 20 }
+Start-Sleep 1
 Shot 'live-search'
 Check 'строка поиска в фокусе' ((Title ([Win.Api]::GetForegroundWindow())) -eq 'Островок')
 TypeText '12'; Keys $SHIFT, 56; TypeText '12'; Shot 'live-calc'

@@ -373,9 +373,15 @@ impl Island {
             asked: false,
             setup_dir,
         };
+        island.place_search();
         island.apply_features();
         island.fetch_icons();
         Ok(island)
+    }
+
+    fn place_search(&mut self) {
+        let height = (self.area.bottom - self.area.top) as f32 * 96.0 / placement().1 as f32;
+        self.model.search_y = (height * model::SEARCH_DROP).round();
     }
 
     fn now(&self) -> f64 {
@@ -688,6 +694,7 @@ impl Island {
             Input::Moved => {
                 let (area, dpi) = placement();
                 self.area = area;
+                self.place_search();
                 if dpi != self.renderer.dpi() {
                     self.renderer.set_dpi(dpi);
                     self.fetch_icons();
@@ -843,7 +850,7 @@ impl Island {
                 }
                 let size = self.renderer.size();
                 let area = self.area;
-                let pos = POINT { x: area.left + (area.right - area.left - size.cx) / 2, y: area.top };
+                let pos = POINT { x: area.left + (area.right - area.left - size.cx) / 2, y: area.top + self.model.drop_px(self.renderer.dpi()) };
                 let painted = self.renderer.paint(&self.model);
                 // Сорвавшийся кадр не повод падать: повторим его на следующем проходе.
                 dirty = painted.and_then(|_| self.renderer.present(self.hwnd, pos, self.model.alpha.x)).is_err();
