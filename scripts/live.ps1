@@ -158,17 +158,23 @@ Add-Type -Namespace Win -Name Find -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindowW(string c, string t);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr w);
 '@
-$island = [Win.Find]::FindWindowW('OstrovWindow', $null)
+# $null PowerShell превратил бы в пустую строку, поэтому заголовок указываем явно.
+$island = [Win.Find]::FindWindowW('OstrovWindow', 'Островок')
+Check 'окно островка найдено и видно' ($island -ne [IntPtr]::Zero -and [Win.Find]::IsWindowVisible($island))
 $form = "Add-Type -AssemblyName System.Windows.Forms; `$f = New-Object Windows.Forms.Form; `$f.FormBorderStyle = 'None'; `$f.WindowState = 'Maximized'; `$f.BackColor = 'SteelBlue'; `$f.Add_Shown({ `$f.Activate() }); `$f.ShowDialog()"
 $full = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form -PassThru -WindowStyle Hidden
 Start-Sleep 7
 Check 'островок спрятался от полноэкранной программы' (-not [Win.Find]::IsWindowVisible($island))
-Keys 44; Start-Sleep 3
-Check 'и не вылез во время скриншота' (-not [Win.Find]::IsWindowVisible($island))
+Keys 44
+# Следим всё время, а не один раз: мелькнуть он мог и на миг.
+$seen = 0
+foreach ($i in 1..60) { if ([Win.Find]::IsWindowVisible($island)) { $seen++ }; Start-Sleep -Milliseconds 50 }
+Check "и не вылез во время скриншота, замечен $seen раз из 60" ($seen -eq 0)
 Whole 'shot-fullscreen'
 Keys $ESC; Start-Sleep 2
 Check 'и после него тоже' (-not [Win.Find]::IsWindowVisible($island))
 $w = [Win.Api]::GetForegroundWindow()
+Check 'впереди снова полноэкранная программа' ([Win.Find]::IsWindowVisible($w))
 $full | Stop-Process -Force
 # Отсчёт с момента, когда окно программы действительно исчезло.
 $clock = [Diagnostics.Stopwatch]::StartNew()
